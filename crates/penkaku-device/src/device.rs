@@ -210,6 +210,20 @@ fn work_xy(st: &GrblStatus, wco: [f32; 3]) -> Option<(f32, f32)> {
     st.wpos.map(|w| (w[0], w[1])).or_else(|| st.mpos.map(|m| (m[0] - wco[0], m[1] - wco[1])))
 }
 
+/// Machine XYZ from a status report: `MPos`, or `WPos` plus the `WCO` sent with it.
+fn machine_pos(st: &GrblStatus) -> Option<[f32; 3]> {
+    st.mpos.or_else(|| {
+        let (w, o) = (st.wpos?, st.wco?);
+        Some(std::array::from_fn(|i| w[i] + o[i]))
+    })
+}
+
+/// `G92` that puts the work origin back at machine position `origin` while the head stands at
+/// machine position `at`: the head's work position is `at − origin` on each axis.
+fn restore_line(at: [f32; 3], origin: [f32; 3]) -> String {
+    format!("G92 X{:.3} Y{:.3} Z{:.3}", at[0] - origin[0], at[1] - origin[1], at[2] - origin[2])
+}
+
 /// XY of every `G0`/`G1` move in stroke `k`.
 fn stroke_points(lines: &[String], strokes: &[usize], k: usize) -> Vec<(f32, f32)> {
     let end = strokes.get(k + 1).copied().unwrap_or(lines.len());
@@ -294,7 +308,7 @@ pub fn spawn(opener: Opener) -> (DeviceHandle, async_channel::Receiver<Event>, J
     let (tx, rx) = mpsc::channel();
     let (ev_tx, ev_rx) = async_channel::unbounded();
     let ctl = Arc::new(Control::default());
-    let actor = Actor { opener, rx, ev: ev_tx, ctl: ctl.clone(), link: None, profile: DeviceProfile::default(), target: None, last_mpos: None, last_wco: [0.0; 3], last_at: None, pen_held: BLACK, quit: false };
+    let actor = Actor { opener, rx, ev: ev_tx, ctl: ctl.clone(), link: None, profile: DeviceProfile::default(), target: None, last_mpos: None, last_wco: [0.0; 3], origin: None, last_at: None, pen_held: BLACK, quit: false };
     let join = std::thread::Builder::new()
         .name("chixie-device".into())
         .spawn(move || actor.run())
@@ -315,6 +329,10 @@ struct Actor {
     last_mpos: Option<[f32; 3]>,
     /// Latest work coordinate offset (`WCO:`); zero until the board reports one.
     last_wco: [f32; 3],
+    /// 设为原点 on all three axes: the machine position of work (0, 0, 0), i.e. the latest `WCO:`
+    /// the board reported since connecting. Grbl keeps G92 in RAM only and a soft reset clears
+    /// it, so the stop puts it back from here.
+    origin: Option<[f32; 3]>,
     /// Last work XY seen during a job (resume: where the head was).
     last_at: Option<(f32, f32)>,
     /// 多色绘制: the pen in the holder (black at job start).
@@ -381,9 +399,12 @@ impl Actor {
         Ok(())
     }
 
-    fn report_line(&self, l: String) {
+    fn report_line(&mut self, l: String) {
         match GrblStatus::parse(&l) {
-            Some(st) => self.emit(Event::Status(st)),
+            Some(st) => {
+                self.origin = st.wco.or(self.origin);
+                self.emit(Event::Status(st))
+            }
             None => self.emit(Event::Log { dir: Dir::Rx, line: l }),
         }
     }
@@ -414,7 +435,7 @@ impl Actor {
     fn handle(&mut self, c: Command) -> Result<()> {
         match c {
             Command::Connect(t) => {
-                self.link = None;
+                (self.link, self.origin) = (None, None);
                 let (link, port) = (self.opener)(&t)?;
                 self.target = Some(t);
                 self.link = Some(link);
@@ -451,7 +472,14 @@ impl Actor {
                         self.cmd(&self.pen_line(Pen::Up))?;
                         self.cmd("G90G0 X0Y0")?;
                     }
-                    Command::Zero => self.cmd("G92 X0 Y0")?,
+                    Command::Zero => {
+                        // Z keeps its offset (the pen heights are absolute work Z); the board
+                        // reports the new WCO in its next status, which records all three axes.
+                        self.cmd("G92 X0 Y0")?;
+                        if let Some(st) = self.poll_status(|st| st.wco.is_some())? {
+                            self.origin = st.wco;
+                        }
+                    }
                     Command::Run(job) => self.run_job(job),
                     _ => unreachable!(),
                 }
@@ -545,7 +573,7 @@ impl Actor {
         let end = base + lines.len();
         let mut acked = base;
         let mut mpos = None;
-        let (mut wco, mut at) = (self.last_wco, self.last_at);
+        let (mut wco, mut at, mut origin) = (self.last_wco, self.last_at, self.origin);
         let ev = self.ev.clone();
         let feed = prelude.iter().copied().chain(lines.iter().map(String::as_str)).chain(sync.then_some("G4 P0"));
         let link = self.link.as_mut().expect("checked by require_link").as_mut();
@@ -558,6 +586,7 @@ impl Actor {
                 StreamEvent::Status(st) => {
                     mpos = st.mpos.or(mpos);
                     wco = st.wco.unwrap_or(wco);
+                    origin = st.wco.or(origin);
                     at = work_xy(&st, wco).or(at);
                     Event::Status(st)
                 }
@@ -567,7 +596,7 @@ impl Actor {
             let _ = ev.send_blocking(out);
         });
         self.last_mpos = mpos.or(self.last_mpos);
-        (self.last_wco, self.last_at) = (wco, at);
+        (self.last_wco, self.last_at, self.origin) = (wco, at, origin);
         r.map(|()| acked).map_err(|e| (acked, e))
     }
 
@@ -708,6 +737,40 @@ impl Actor {
         }
     }
 
+    /// Send `?` (again every 100 ms) and return the first status report that passes `want`,
+    /// or `None` after 500 ms. Other lines are reported as usual.
+    fn poll_status(&mut self, want: impl Fn(&GrblStatus) -> bool) -> Result<Option<GrblStatus>> {
+        let until = Instant::now() + Duration::from_millis(500);
+        let mut ask = Instant::now();
+        while Instant::now() < until {
+            if Instant::now() >= ask {
+                self.link_mut().write_all(&[realtime::STATUS])?;
+                ask = Instant::now() + Duration::from_millis(100);
+            }
+            let Some(l) = self.link_mut().read_line()? else { continue };
+            match GrblStatus::parse(&l) {
+                Some(st) if want(&st) => {
+                    self.emit(Event::Status(st.clone()));
+                    return Ok(Some(st));
+                }
+                Some(st) => self.emit(Event::Status(st)),
+                None => self.emit(Event::Log { dir: Dir::Rx, line: l }),
+            }
+        }
+        Ok(None)
+    }
+
+    /// After a soft reset (which clears G92), make work = machine − `origin` again on X, Y and Z:
+    /// `G92` names the work position the head stands at now. Without a known origin or a
+    /// position report there is nothing to restore.
+    fn restore_origin(&mut self, origin: Option<[f32; 3]>) -> Result<()> {
+        let Some(o) = origin else { return Ok(()) };
+        let Some(m) = self.poll_status(|st| machine_pos(st).is_some())?.as_ref().and_then(machine_pos) else { return Ok(()) };
+        self.cmd(&restore_line(m, o))?;
+        self.origin = Some(o);
+        Ok(())
+    }
+
     /// Pen up, then rapid back to the work origin (the zero set before the job).
     fn park(&mut self) -> Result<()> {
         self.cmd(&self.pen_line(Pen::Up))?;
@@ -715,10 +778,13 @@ impl Actor {
     }
 
     /// Stop = feed hold (already sent by `stream`) → wait for the hold to settle → soft reset
-    /// (flushes the planner without losing position) → unlock → pen up → back to origin.
+    /// (flushes the planner without losing machine position, but clears the G92 work origin) →
+    /// unlock → put the X/Y/Z origin back → pen up → back to origin.
     /// If the hold never settled, a reset mid-motion may have lost position, so the head stays put
     /// (pen up) rather than rapid to a wrong origin.
     fn end_stopped(&mut self, page: usize, line: usize) {
+        // Taken before the reset: reports after it show the cleared offset.
+        let origin = self.origin;
         let r = (|| -> Result<()> {
             let link = self.link_mut();
             link.write_all(&[realtime::FEED_HOLD])?;
@@ -751,6 +817,8 @@ impl Actor {
             }
             self.ctl.reset();
             let _ = self.cmd("$X"); // best effort; only needed if the reset raised an alarm
+            // Before the pen moves: the pen heights are work Z, which the reset just shifted.
+            self.restore_origin(origin)?;
             if settled { self.park() } else { self.cmd(&self.pen_line(Pen::Up)) }
         })();
         if let Err(e) = r {
@@ -952,8 +1020,43 @@ mod tests {
         assert!(f.realtime.contains(&realtime::FEED_HOLD) && f.realtime.contains(&realtime::SOFT_RESET));
         // Hold settled (Hold:0), so after the reset the pen lifts and the head parks at the origin.
         assert_eq!(&f.lines[f.lines.len() - 2..], ["G1G90 Z0 F8000", "G90G0 X0Y0"]);
+        // The board never reported a work offset: nothing to put back.
+        assert!(!f.lines.iter().any(|l| l.starts_with("G92")));
         drop(f);
         h.send(Command::Shutdown);
+    }
+
+    /// 设为原点 records the work offset on X, Y and Z. A real Grbl clears G92 on the stop's soft
+    /// reset, so before the pen moves the actor puts all three back; otherwise the pen heights
+    /// (work Z) and the park would be measured from machine zero.
+    #[test]
+    fn stop_restores_the_xyz_origin_after_the_reset() {
+        // After `G92 X0 Y0` the board reports work zero at machine (10, 20) with Z offset −0.5.
+        let (h, ev, fake) = start(Fake { status: "<Idle|MPos:10.000,20.000,1.500|WCO:10.000,20.000,-0.500>".into(), ..Default::default() });
+        wait_for(&ev, |e| matches!(e, Event::Connected { .. }));
+        h.send(Command::Zero);
+        h.send(Command::Send("G4 P0".into())); // the actor is past Zero once this goes out
+        wait_for(&ev, |e| matches!(e, Event::Log { dir: Dir::Tx, line } if line == "G4 P0"));
+        // Mid-job reports carry no WCO; after the reset the head holds at machine (13, 25, 2).
+        fake.lock().unwrap().status = "<Hold:0|MPos:13.000,25.000,2.000>".into();
+        h.send(Command::Run(Job { pages: vec![page(5), page(5)], ..Default::default() }));
+        wait_for(&ev, |e| matches!(e, Event::AwaitingSheet { .. }));
+        h.stop();
+        assert!(matches!(wait_for(&ev, |e| matches!(e, Event::JobEnded { .. })), Event::JobEnded { outcome: JobOutcome::Stopped, .. }));
+        let f = fake.lock().unwrap();
+        assert!(f.lines.contains(&"G92 X0 Y0".to_string()));
+        assert_eq!(&f.lines[f.lines.len() - 4..], ["$X", "G92 X3.000 Y5.000 Z2.500", "G1G90 Z0 F8000", "G90G0 X0Y0"]);
+        drop(f);
+        h.send(Command::Shutdown);
+    }
+
+    #[test]
+    fn restore_line_names_the_heads_work_position() {
+        assert_eq!(restore_line([13.0, 25.0, 2.0], [10.0, 20.0, -0.5]), "G92 X3.000 Y5.000 Z2.500");
+        // `$10` set to report WPos: machine = WPos + WCO.
+        let st = GrblStatus::parse("<Idle|WPos:3.000,5.000,2.500|WCO:10.000,20.000,-0.500>").unwrap();
+        assert_eq!(machine_pos(&st), Some([13.0, 25.0, 2.0]));
+        assert_eq!(machine_pos(&GrblStatus::parse("<Idle|WPos:3,5,2>").unwrap()), None);
     }
 
     #[test]
