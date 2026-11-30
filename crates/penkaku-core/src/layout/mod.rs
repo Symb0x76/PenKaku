@@ -565,6 +565,9 @@ pub struct PageParams {
     pub grid_pair_letters: bool,
     /// Grid: a word (jieba, feature `segment`) that would cross a row end starts the next row.
     pub grid_keep_words: bool,
+    /// Free ruling: after an object the text goes on at the next multiple of `line_height`
+    /// (a table cell's own layout, whose lines are the table's rows).
+    pub row_grid: bool,
 }
 
 impl Default for PageParams {
@@ -582,6 +585,7 @@ impl Default for PageParams {
             kinsoku: false,
             grid_pair_letters: false,
             grid_keep_words: false,
+            row_grid: false,
         }
     }
 }

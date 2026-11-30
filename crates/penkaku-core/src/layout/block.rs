@@ -96,6 +96,14 @@ fn leave(pen: &mut Pen, top: f32, bottom: f32, last_slot: usize) {
             pen.slot = last_slot.min(page_slots - 1);
             pen.enter_slot();
         }
+        // A table cell's own layout: the next line starts on the next row of the cell's pitch,
+        // so text under a picture keeps to the rows (the rules, on ruled paper).
+        _ if pen.p.row_grid => {
+            let lh = pen.p.line_height;
+            pen.line_top = ((bottom / lh) - 1e-3).ceil().max(1.0) * lh - lh;
+            pen.row_top = top;
+            pen.row_h = bottom - top;
+        }
         _ => {
             let gap = EM_UNITS * pen.p.mm_per_unit * 0.4;
             pen.line_top = bottom + gap - pen.p.line_height;
@@ -154,6 +162,7 @@ fn sub_layout(pen: &Pen, f: &Flow, font: &(impl Glyphs + ?Sized), chars: &[char]
         origin: (0.0, 0.0),
         line_height: pitch,
         mm_per_unit: p.mm_per_unit * k,
+        row_grid: true,
         ..p.clone()
     };
     let paras = vec![Para { align: Align::Left, first_indent: Some(0.0) }; chars.iter().filter(|&&c| c == '\n').count() + 1];

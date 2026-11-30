@@ -240,6 +240,20 @@ fn caption_under_a_picture_in_a_cell_grows_its_row() {
 }
 
 #[test]
+fn caption_under_a_picture_in_a_cell_keeps_to_the_rows() {
+    // A 27 mm picture spans three 10 mm rows; its caption takes the fourth, written like every
+    // other row (on ruled paper: on the rule), not 0.4 em under the picture's foot.
+    let t = format!("{OBJECT}{OBJECT}\nX{CELL_BREAK}X{TABLE_END}");
+    let b = vec![(0, Block::Table { cols: vec![60.0, 60.0], borders: None }), (1, picture(50.0, 27.0, 1))];
+    let doc = with_blocks(&t, &b, &[], &tall_page(200.0));
+    let top = |k: usize| doc.lines[doc.line_of(k)].top;
+    assert!((top(0) - top(3) - 30.0).abs() < 1e-3, "caption line {} mm under the table top", top(0) - top(3));
+    // Its strokes sit where the other cell's first-row text sits, three rows lower.
+    let y = |k: usize| tagged(&doc, k).iter().map(|s| y_span(s).0).fold(f32::MAX, f32::min);
+    assert!((y(3) - y(5) - 30.0).abs() < 1e-3, "caption {} vs first row {}", y(3), y(5));
+}
+
+#[test]
 fn inline_table_frame_wavers_with_handwriting_but_keeps_corners() {
     let (t, b) = small_table();
     let p = PageParams { page: Some(PageBox { width: 100.0, height: 200.0 }), style: HandwritingStyle { enabled: true, seed: 3, ..Default::default() }, ..Default::default() };
