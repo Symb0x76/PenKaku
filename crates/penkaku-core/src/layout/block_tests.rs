@@ -207,6 +207,20 @@ fn pictures_in_table_cells_stay_side_by_side() {
 }
 
 #[test]
+fn caption_under_a_picture_in_a_cell_grows_its_row() {
+    // Row 1: [picture 50 × 30 ¶ caption "X"] [·]; row 2: ["X"]. The caption sits below the
+    // picture, and the next row starts below the caption, not over it.
+    let t = format!("{OBJECT}{OBJECT}\nX{CELL_BREAK}{CELL_BREAK}X{CELL_BREAK}{TABLE_END}");
+    let b = vec![(0, Block::Table { cols: vec![60.0, 60.0], borders: Some(true) }), (1, picture(50.0, 30.0, 1))];
+    let doc = with_blocks(&t, &b, &[], &tall_page(200.0));
+    let foot = -(doc.pictures[0].top - doc.pictures[0].h);
+    let bottom = |k: usize| tagged(&doc, k).iter().map(|s| y_span(s).1).fold(f32::MIN, f32::max);
+    let top = |k: usize| tagged(&doc, k).iter().map(|s| y_span(s).0).fold(f32::MAX, f32::min);
+    assert!(top(3) >= foot - 1e-3, "caption {} below the picture's foot {foot}", top(3));
+    assert!(top(6) >= bottom(3) - 1e-3, "row 2 text {} below the caption {}", top(6), bottom(3));
+}
+
+#[test]
 fn inline_table_frame_wavers_with_handwriting_but_keeps_corners() {
     let (t, b) = small_table();
     let p = PageParams { page: Some(PageBox { width: 100.0, height: 200.0 }), style: HandwritingStyle { enabled: true, seed: 3, ..Default::default() }, ..Default::default() };

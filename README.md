@@ -18,6 +18,8 @@
 
 *Formerly `chixie-rs` — see [Rename Proposal](docs/rename-proposal.md).*
 
+Handwriting with a pen plotter usually means stitching together a G-code sender, a vendor-locked Windows client, and a separate typesetting tool; PenKaku does the whole job offline in one cross-platform app: document editing, ruled-paper layout, realistic handwriting, and resilient serial plotting.
+
 An open-source, cross-platform **pen-plotter & handwriting-machine desktop host and CLI** written in **Rust**, targeting DIY and commercial writing plotters built around **CH340 / GD32** USB-serial chips and **GRBL / Grbl_ESP32** controllers (including ChiXie hardware and compatible ecosystems).
 
 Unlike traditional G-code senders built for CNC milling or raw vector art, this project unifies the entire handwriting workflow: **rich-text document editing → ruled/grid/table paper layout → deterministic handwriting synthesis → resilient serial streaming and line-exact resume**—plus direct vector PDF export for printing.
@@ -25,6 +27,25 @@ Unlike traditional G-code senders built for CNC milling or raw vector art, this 
 > Runs natively on **Windows, macOS, and Linux**. Uses standard single-line SVG fonts (compatible with Inkscape Hershey Text) and works **100% offline**, while keeping backward compatibility with ChiXie cloud fonts and ChiXie3 import formats.
 >
 > **ChiXie account login is supported:** sign in with your existing ChiXie (炽写) account to browse the cloud font catalog and download your fonts into the local library. Login is optional — once downloaded, fonts stay on disk and everything works offline.
+
+---
+
+## Quick Start
+
+```sh
+git clone https://github.com/Symb0x76/PenKaku && cd PenKaku   # 1. Install (Rust 1.98+, or grab a build from Releases)
+PENKAKU_FAKE=1 cargo run -p penkaku-gui                        # 2. Run with no hardware or account
+```
+
+3. **First run:** the editor opens. Writing a page streams G-code to a simulated Grbl board with live progress, so you can see the whole pipeline before connecting a plotter.
+
+## Key Features
+
+- **Write like a document:** Rich text with Word-style formatting, laid out on ruled, grid, dual-line, or table templates, with no Inkscape step.
+- **Realistic handwriting:** Per-character jitter, pressure tiers, cursive stroke joining, and CJK kinsoku. Identical documents produce byte-identical G-code.
+- **Survives real hardware:** Auto-reconnects when a CH340/GD32 board drops mid-job, and resumes line-exact from the last stroke.
+- **Offline and cross-platform:** Native Windows, macOS, and Linux builds. Editing, layout, export, and plotting need no login or cloud.
+- **Plots to common boards:** Grbl and Grbl_ESP32 over USB serial, Telnet, or ESP3D, with stepper, servo, or solenoid pen lifts, plus vector PDF export for printing.
 
 ---
 

@@ -357,10 +357,13 @@ fn lay_table(pen: &mut Pen, f: &Flow, font: &(impl Glyphs + ?Sized), i: usize, e
     let (mut top, mut bottom, mut last_slot) = (0.0, 0.0, pen.slot);
     for r in 0..cells.len().div_ceil(ncols) {
         let row = r * ncols..((r + 1) * ncols).min(cells.len());
-        // A cell's height in lines: its text lines, or more when a picture reaches lower.
+        // A cell's height in lines: its text lines, or more when a picture (written `voff` lower,
+        // like the text) or the text below it reaches lower — a picture's line counts once but
+        // spans many pitches.
         let depth = |d: &Document| {
-            let pic = d.pictures.iter().map(|s| s.h - s.top).fold(0.0f32, f32::max);
-            ((pic / pitch) - 1e-3).ceil().max(0.0) as usize
+            let pic = d.pictures.iter().map(|s| s.h - s.top + voff).fold(0.0f32, f32::max);
+            let text = d.lines.iter().map(|l| -l.bottom).fold(0.0f32, f32::max);
+            ((pic.max(text) / pitch) - 1e-3).ceil().max(0.0) as usize
         };
         let lines = row.clone().map(|c| subs[c].lines.len().max(depth(&subs[c])).max(1)).max().unwrap_or(1);
         if r > 0 {
