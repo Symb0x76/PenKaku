@@ -45,6 +45,25 @@ fn small_table() -> (String, Vec<(usize, Block)>) {
 }
 
 #[test]
+fn clicking_a_cell_puts_the_caret_in_that_cell() {
+    // Cells of one row share their lines' heights; the click's x picks the cell.
+    let (t, b) = small_table();
+    let doc = with_blocks(&t, &b, &[], &tall_page(200.0));
+    let at = |k: usize, dx: f32| {
+        let c = doc.caret(k);
+        doc.index_at(c.page, c.x + dx, (c.top + c.bottom) / 2.0)
+    };
+    assert_eq!(at(3, 0.5), 3, "first cell");
+    assert_eq!(at(5, 0.5), 5, "second cell, row one");
+    assert_eq!(at(6, 0.5), 6);
+    // Right of the second cell's text: its end, not the row's first cell.
+    assert_eq!(at(7, 3.0), 7);
+    assert_eq!(at(8, 0.5), 8, "first cell, row two");
+    // Right of it, beside the empty last cell: still that cell's end.
+    assert_eq!(at(9, 2.0), 9);
+}
+
+#[test]
 fn inline_table_draws_its_frame_and_puts_cells_in_place() {
     let (t, b) = small_table();
     let doc = with_blocks(&t, &b, &[], &tall_page(200.0));

@@ -479,17 +479,26 @@ impl Document {
         self.boxes[l.start..l.end].iter().position(|b| x < (b.x0 + b.x1) / 2.0).map_or(l.end, |k| l.start + k)
     }
 
+    /// How far x (mm) is from the span of line `li`'s char boxes and caret stops: 0 inside it,
+    /// ∞ when the line has none (an empty last table cell never takes a click from its row).
+    fn x_distance(&self, li: usize, x: f32) -> f32 {
+        let l = self.lines[li];
+        let end = (l.end + 1).min(self.boxes.len());
+        let span = self.boxes.get(l.start.min(end)..end).into_iter().flatten().filter(|b| b.line == li).fold(None, |s: Option<(f32, f32)>, b| {
+            Some(s.map_or((b.x0, b.x1), |(a, c)| (a.min(b.x0), c.max(b.x1))))
+        });
+        span.map_or(f32::INFINITY, |(a, b)| (a - x).max(x - b).max(0.0))
+    }
+
     /// Caret index for a point on `page` (mm): the line under y (or the nearest), then nearest x.
+    /// Lines side by side at the same height (the cells of a table row, ruled columns) go by x.
     pub fn index_at(&self, page: usize, x: f32, y: f32) -> usize {
-        let best = self
-            .lines
-            .iter()
-            .enumerate()
-            .filter(|(_, l)| l.page == page)
-            .min_by(|(_, a), (_, b)| {
-                let d = |l: &LineInfo| if y <= l.top && y >= l.bottom { 0.0 } else { (y - (l.top + l.bottom) / 2.0).abs() };
-                d(a).total_cmp(&d(b))
-            })
+        let dy = |l: &LineInfo| if y <= l.top && y >= l.bottom { 0.0 } else { (y - (l.top + l.bottom) / 2.0).abs() };
+        let on_page = || self.lines.iter().enumerate().filter(|(_, l)| l.page == page);
+        let nearest = on_page().map(|(_, l)| dy(l)).fold(f32::INFINITY, f32::min);
+        let best = on_page()
+            .filter(|(_, l)| dy(l) <= nearest + 1e-3)
+            .min_by(|(a, _), (b, _)| self.x_distance(*a, x).total_cmp(&self.x_distance(*b, x)))
             .map(|(i, _)| i);
         match best {
             Some(li) => self.index_on_line(li, x),
