@@ -281,8 +281,33 @@ impl EditDoc {
         let kind = if text.chars().count() == 1 && !text.contains('\n') { LastEdit::Typing } else { LastEdit::None };
         self.checkpoint(kind);
         let sel = self.selection();
-        self.splice(sel, text);
+        self.splice_selection(sel, text);
         self.marked = None;
+    }
+
+    /// [`splice`](Self::splice) for a selection: the structure of inline tables it only partly
+    /// covers stays ([`table_keeps`](Self::table_keeps)); the text between goes, and `text` lands
+    /// where the selection started (or in the first gap after kept markers).
+    fn splice_selection(&mut self, range: Range<usize>, text: &str) {
+        let keep = self.table_keeps(range.clone());
+        if keep.is_empty() {
+            self.splice(range, text);
+            return;
+        }
+        // The gaps between kept chars, removed last-first so earlier indices stay valid.
+        let mut gaps = Vec::new();
+        let mut from = range.start;
+        for &k in keep.iter().chain(std::iter::once(&range.end)) {
+            if k > from {
+                gaps.push(from..k);
+            }
+            from = k + 1;
+        }
+        let first = gaps.first().cloned().unwrap_or(range.start..range.start);
+        for g in gaps.into_iter().skip(1).rev() {
+            self.splice(g, "");
+        }
+        self.splice(first, text);
     }
 
     /// Several replacements as one undo step (刷新数据, 批量建页). `edits` must not overlap; they
@@ -336,7 +361,7 @@ impl EditDoc {
             return false;
         }
         self.checkpoint(LastEdit::Deleting);
-        self.splice(r, "");
+        self.splice_selection(r, "");
         true
     }
 

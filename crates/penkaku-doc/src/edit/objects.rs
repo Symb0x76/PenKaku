@@ -164,6 +164,36 @@ impl EditDoc {
         }
     }
 
+    /// The chars of `r` a selection edit must keep: the markers and cell breaks of every inline
+    /// table `r` only partly covers, and the paragraph breaks just outside such a table (Word
+    /// clears the cells and never merges two tables). A table wholly inside `r` goes with it.
+    pub(super) fn table_keeps(&self, r: Range<usize>) -> Vec<usize> {
+        let c = self.doc.chars();
+        let mut keep = Vec::new();
+        let mut k = r.start;
+        while k < r.end {
+            let t = match c[k] {
+                OBJECT if matches!(self.doc.attrs(k).block, Some(Block::Table { .. })) => self.table_at(k + 1),
+                TABLE_END | CELL_BREAK => self.table_at(k),
+                _ => None,
+            };
+            let Some(t) = t.filter(|t| !(r.start <= t.anchor && t.end < r.end)) else {
+                k += 1;
+                continue;
+            };
+            let outer = t.anchor.saturating_sub(1)..t.end + 2;
+            keep.extend((outer.start.max(r.start)..outer.end.min(r.end)).filter(|&j| match c[j] {
+                '\n' => j + 1 == t.anchor || j == t.end + 1,
+                OBJECT => j == t.anchor,
+                TABLE_END => j == t.end,
+                CELL_BREAK => t.cells.iter().any(|cell| cell.end == j),
+                _ => false,
+            }));
+            k = t.end + 1;
+        }
+        keep
+    }
+
     /// Several splices and an optional new block, into the current undo step (the caller opens
     /// it). Splices must not overlap; they are applied last-first.
     fn table_edit(&mut self, mut edits: Vec<(Range<usize>, String)>, block: Option<(usize, Block)>, caret: usize) {
@@ -356,6 +386,64 @@ mod tests {
         d.move_to(7, false); // after the end marker, before '\n'
         assert!(!d.backspace(false));
         assert_eq!(shown(&d), "a\n[|||]\nb");
+    }
+
+    /// `a`, two one-row tables `[x|y]` and `[p|q]` (side-by-side figures, as Word reports keep
+    /// them), `b`.
+    fn two_tables() -> EditDoc {
+        let mut d = EditDoc::from_text("ab");
+        d.move_to(1, false);
+        d.insert_table(1, 2, 60.0);
+        d.insert("x");
+        d.next_inline_cell();
+        d.insert("y");
+        d.move_to(d.text().chars().position(|c| c == TABLE_END).unwrap() + 1, false);
+        d.insert_table(1, 2, 60.0);
+        d.insert("p");
+        d.next_inline_cell();
+        d.insert("q");
+        assert_eq!(shown(&d), "a\n[x|y]\n[p|q]\nb");
+        d
+    }
+
+    #[test]
+    fn deleting_a_selection_across_two_tables_keeps_both() {
+        // From y through p: the text goes, the end of one table and the start of the next stay
+        // (Word clears the cells; it never merges two tables).
+        let mut d = two_tables();
+        d.select_range(5..11);
+        assert!(d.delete(false));
+        assert_eq!(shown(&d), "a\n[x|]\n[|q]\nb");
+        assert!(d.document().is_consistent());
+        d.undo();
+        assert_eq!(shown(&d), "a\n[x|y]\n[p|q]\nb");
+        // Typing over it: the text lands where the selection started.
+        d.select_range(5..11);
+        d.insert("Z");
+        assert_eq!(shown(&d), "a\n[x|Z]\n[|q]\nb");
+        assert_eq!(d.caret(), 6);
+    }
+
+    #[test]
+    fn a_selection_into_a_table_keeps_its_paragraph_and_cells() {
+        // From a into the first cell: the table still starts a paragraph of its own.
+        let mut d = two_tables();
+        d.select_range(0..4);
+        assert!(d.delete(false));
+        assert_eq!(shown(&d), "\n[|y]\n[p|q]\nb");
+        // Across two cells of one table: both cells cleared, the cell break stays.
+        let mut d = two_tables();
+        d.select_range(3..6);
+        assert!(d.delete(false));
+        assert_eq!(shown(&d), "a\n[|]\n[p|q]\nb");
+    }
+
+    #[test]
+    fn a_selection_holding_a_whole_table_deletes_it() {
+        let mut d = two_tables();
+        d.select_range(2..8);
+        assert!(d.delete(false));
+        assert_eq!(shown(&d), "a\n[p|q]\nb");
     }
 
     #[test]
