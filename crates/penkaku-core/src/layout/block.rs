@@ -388,10 +388,11 @@ fn lay_table(pen: &mut Pen, f: &Flow, font: &(impl Glyphs + ?Sized), i: usize, e
                 _ => pen.line_top = bottom,
             }
         }
-        // A row that fits on a page moves down whole when it does not fit here. A taller one
-        // (a long cell) is written from here in chunks of whole lines, one per page or column,
-        // each with its own piece of frame.
-        let split = room_rows(pen, pitch).is_some_and(|(_, full)| lines > full);
+        // A row of at most half a page moves down whole when it does not fit here. A taller one
+        // (a long cell, a code block imported from Word) is written from here in chunks of whole
+        // lines, one per page or column, each with its own piece of frame: moving it whole would
+        // leave most of a page blank.
+        let split = room_rows(pen, pitch).is_some_and(|(_, full)| lines * 2 > full);
         if !split {
             top = make_room(pen, lines as f32 * pitch, lines);
         }

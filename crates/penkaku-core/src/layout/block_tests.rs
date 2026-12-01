@@ -168,6 +168,21 @@ fn free_table_row_taller_than_the_page_goes_on_overleaf() {
     assert!(doc.pages.len() >= 3);
 }
 
+#[test]
+fn row_taller_than_half_a_page_starts_where_it_is() {
+    // 5 lines of text on a 10-line page, then an 8-line cell (a code block imported from Word):
+    // it fits on a page, but moving it whole would leave half the page empty, so it fills the
+    // 5 lines left and goes on overleaf.
+    let long = "X".repeat(40);
+    let t = format!("X\nX\nX\nX\nX\n{OBJECT}{long}{TABLE_END}");
+    let anchor = 10;
+    let doc = with_blocks(&t, &[(anchor, Block::Table { cols: vec![30.0], borders: Some(true) })], &[], &tall_page(100.0));
+    assert!(all_on_paper(&doc, 100.0));
+    let cell_lines: Vec<usize> = doc.lines.iter().filter(|l| l.start > anchor && l.end <= anchor + 41).map(|l| l.page).collect();
+    assert_eq!(cell_lines, vec![0, 0, 0, 0, 0, 1, 1, 1]);
+    assert!(doc.pages[0].stroke_chars.contains(&anchor) && doc.pages[1].stroke_chars.contains(&anchor), "framed on both pages");
+}
+
 fn picture(w: f32, h: f32, number: u32) -> Block {
     Block::Picture { w_mm: w, h_mm: h, number, media: format!("image{number}.png"), data: ImageData::default() }
 }
