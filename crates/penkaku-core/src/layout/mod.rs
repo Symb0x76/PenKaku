@@ -276,6 +276,41 @@ impl ImageData {
     pub fn bytes(&self) -> Option<&[u8]> {
         self.0.as_deref()
     }
+    /// The image's size in pixels, from its header (PNG, JPEG, GIF, BMP); `None` otherwise.
+    pub fn pixel_size(&self) -> Option<(u32, u32)> {
+        let b = self.bytes()?;
+        let be = |i: usize| b.get(i..i + 4).map(|s| u32::from_be_bytes([s[0], s[1], s[2], s[3]]));
+        let le16 = |i: usize| b.get(i..i + 2).map(|s| u32::from(u16::from_le_bytes([s[0], s[1]])));
+        let le32 = |i: usize| b.get(i..i + 4).map(|s| i32::from_le_bytes([s[0], s[1], s[2], s[3]]).unsigned_abs());
+        let size = match b {
+            [0x89, b'P', b'N', b'G', ..] => (be(16)?, be(20)?),
+            [0xFF, 0xD8, ..] => jpeg_frame(b).map(|(w, h, _)| (w, h))?,
+            [b'G', b'I', b'F', ..] => (le16(6)?, le16(8)?),
+            [b'B', b'M', ..] => (le32(18)?, le32(22)?),
+            _ => return None,
+        };
+        (size.0 > 0 && size.1 > 0).then_some(size)
+    }
+}
+
+/// Width, height and colour components from a JPEG's start-of-frame marker.
+pub fn jpeg_frame(b: &[u8]) -> Option<(u32, u32, u8)> {
+    let mut i = 2;
+    while i + 9 < b.len() {
+        if b[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        let m = b[i + 1];
+        if (0xC0..=0xCF).contains(&m) && !matches!(m, 0xC4 | 0xC8 | 0xCC) {
+            let h = u32::from(b[i + 5]) << 8 | u32::from(b[i + 6]);
+            let w = u32::from(b[i + 7]) << 8 | u32::from(b[i + 8]);
+            return Some((w, h, b[i + 9]));
+        }
+        let len = (usize::from(b[i + 2]) << 8) | usize::from(b[i + 3]);
+        i += 2 + len;
+    }
+    None
 }
 
 impl std::fmt::Debug for ImageData {

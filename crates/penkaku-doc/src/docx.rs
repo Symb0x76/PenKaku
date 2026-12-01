@@ -913,7 +913,7 @@ fn attach_pictures(zip: &mut ZipArchive<Cursor<&[u8]>>, doc: &mut Document) {
     let rels = relationships(zip);
     for (n, i) in pictures.into_iter().enumerate() {
         let mut a = doc.attrs(i).clone();
-        let Some(Block::Picture { number, media, data, .. }) = a.block.as_mut() else { continue };
+        let Some(Block::Picture { w_mm, h_mm, number, media, data }) = a.block.as_mut() else { continue };
         // A Word relationship id; a name under word/media; or, in a file we wrote, the n-th
         // picture's own relationship (`Pictures::of` numbers them in text order).
         let candidates = [rels.get(media.as_str()).cloned(), Some(format!("word/media/{media}")), rels.get(&format!("rIdImg{}", n + 1)).cloned()];
@@ -924,6 +924,11 @@ fn attach_pictures(zip: &mut ZipArchive<Cursor<&[u8]>>, doc: &mut Document) {
         }) {
             *data = penkaku_core::layout::ImageData::new(bytes);
             *media = path.rsplit('/').next().unwrap_or(&path).to_string();
+        }
+        // The image's own shape: Word's width, the height its pixels give (a picture stretched
+        // in Word, or an extent rounded off, would print distorted).
+        if let Some((pw, ph)) = data.pixel_size() {
+            *h_mm = *w_mm * ph as f32 / pw as f32;
         }
         if *number == 0 {
             *number = n as u32 + 1;
@@ -1169,7 +1174,11 @@ mod tests {
         }
     }
 
-    /// A Word file: "图如下" ¶ a 50.8 × 25.4 mm PNG ¶ a table whose cell holds a 25.4 mm JPEG.
+    /// A JPEG header: SOF0, 4 × 3 px, 3 components.
+    const PHOTO_4X3: [u8; 12] = [0xFF, 0xD8, 0xFF, 0xC0, 0, 17, 8, 0, 3, 0, 4, 3];
+
+    /// A Word file: "图如下" ¶ a 50.8 × 25.4 mm PNG ¶ a table whose cell holds a 4 × 3 px JPEG
+    /// stretched in Word to a 25.4 mm square.
     fn word_with_pictures() -> Vec<u8> {
         let drawing = |rid: &str, cx: u32, cy: u32| {
             format!(r#"<w:r><w:drawing><wp:inline><wp:extent cx="{cx}" cy="{cy}"/><a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="{rid}"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#)
@@ -1181,7 +1190,7 @@ mod tests {
         );
         let rels = r#"<Relationships xmlns="x"><Relationship Id="rId5" Type="image" Target="media/image1.png"/><Relationship Id="rId6" Type="image" Target="/word/media/photo.jpg"/></Relationships>"#;
         let mut z = ZipWriter::new(Cursor::new(Vec::new()));
-        for (name, body) in [("word/document.xml", doc.as_bytes()), ("word/_rels/document.xml.rels", rels.as_bytes()), ("word/media/image1.png", &[0x89, b'P', b'N', b'G', 1, 2][..]), ("word/media/photo.jpg", &[0xFF, 0xD8, 9][..])] {
+        for (name, body) in [("word/document.xml", doc.as_bytes()), ("word/_rels/document.xml.rels", rels.as_bytes()), ("word/media/image1.png", &[0x89, b'P', b'N', b'G', 1, 2][..]), ("word/media/photo.jpg", &PHOTO_4X3[..])] {
             z.start_file(name, SimpleFileOptions::default()).unwrap();
             z.write_all(body).unwrap();
         }
@@ -1205,7 +1214,8 @@ mod tests {
         assert_eq!(p.len(), 2);
         assert_eq!((p[0].1, p[0].2, p[0].3, p[0].4.as_str()), (51.0, 25.0, 1, "image1.png"));
         assert_eq!(p[0].5, vec![0x89, b'P', b'N', b'G', 1, 2]);
-        assert_eq!((p[1].1, p[1].2, p[1].3, p[1].4.as_str()), (25.0, 25.0, 2, "photo.jpg"));
+        // The stretched JPEG gets its own 4:3 shape back: 25.4 mm wide, 19.05 mm tall.
+        assert_eq!((p[1].1, p[1].2, p[1].3, p[1].4.as_str()), (25.0, 19.0, 2, "photo.jpg"));
         // The second sits in the table's only cell.
         let t = l.doc.text();
         assert_eq!(t, format!("图如下\n{OBJECT}\n{OBJECT}{OBJECT}{TABLE_END}\n"));

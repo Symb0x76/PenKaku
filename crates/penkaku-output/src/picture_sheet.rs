@@ -157,7 +157,7 @@ fn num(v: f32) -> String {
 fn image_object(out: &mut lopdf::Document, bytes: &[u8]) -> Option<lopdf::ObjectId> {
     match bytes {
         [0xFF, 0xD8, ..] => {
-            let (w, h, comps) = jpeg_size(bytes)?;
+            let (w, h, comps) = layout::jpeg_frame(bytes)?;
             let space = match comps {
                 1 => "DeviceGray",
                 4 => "DeviceCMYK",
@@ -186,26 +186,6 @@ fn image_object(out: &mut lopdf::Document, bytes: &[u8]) -> Option<lopdf::Object
         }
         _ => None,
     }
-}
-
-/// Width, height and components from a JPEG's start-of-frame marker.
-fn jpeg_size(b: &[u8]) -> Option<(u32, u32, u8)> {
-    let mut i = 2;
-    while i + 9 < b.len() {
-        if b[i] != 0xFF {
-            i += 1;
-            continue;
-        }
-        let m = b[i + 1];
-        if (0xC0..=0xCF).contains(&m) && !matches!(m, 0xC4 | 0xC8 | 0xCC) {
-            let h = u32::from(b[i + 5]) << 8 | u32::from(b[i + 6]);
-            let w = u32::from(b[i + 7]) << 8 | u32::from(b[i + 8]);
-            return Some((w, h, b[i + 9]));
-        }
-        let len = (usize::from(b[i + 2]) << 8) | usize::from(b[i + 3]);
-        i += 2 + len;
-    }
-    None
 }
 
 /// 「图`number`」 in the handwriting font, `h` mm tall, its top-left at (0, 0); strokes in mm, y
@@ -326,6 +306,6 @@ mod tests {
         let page = d.get_object(*d.get_pages().values().next().unwrap()).unwrap().as_dict().unwrap();
         let mb: Vec<f32> = page.get(b"MediaBox").unwrap().as_array().unwrap().iter().map(|o| o.as_float().unwrap()).collect();
         assert!((mb[2] - 595.28).abs() < 0.1 && (mb[3] - 841.89).abs() < 0.1, "A4: {mb:?}");
-        assert_eq!(jpeg_size(&[0xFF, 0xD8, 0xFF, 0xC0, 0, 17, 8, 0, 3, 0, 4, 3]), Some((4, 3, 3)));
+        assert_eq!(layout::jpeg_frame(&[0xFF, 0xD8, 0xFF, 0xC0, 0, 17, 8, 0, 3, 0, 4, 3]), Some((4, 3, 3)));
     }
 }
