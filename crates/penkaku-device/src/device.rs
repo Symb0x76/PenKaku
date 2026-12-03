@@ -308,7 +308,7 @@ pub fn spawn(opener: Opener) -> (DeviceHandle, async_channel::Receiver<Event>, J
     let (tx, rx) = mpsc::channel();
     let (ev_tx, ev_rx) = async_channel::unbounded();
     let ctl = Arc::new(Control::default());
-    let actor = Actor { opener, rx, ev: ev_tx, ctl: ctl.clone(), link: None, profile: DeviceProfile::default(), target: None, last_mpos: None, last_wco: [0.0; 3], origin: None, last_at: None, pen_held: BLACK, quit: false };
+    let actor = Actor { opener, rx, ev: ev_tx, ctl: ctl.clone(), link: None, profile: DeviceProfile::default(), target: None, last_mpos: None, last_wco: [0.0; 3], origin: None, zeroed: false, last_at: None, pen_held: BLACK, quit: false };
     let join = std::thread::Builder::new()
         .name("chixie-device".into())
         .spawn(move || actor.run())
@@ -333,6 +333,9 @@ struct Actor {
     /// the board reported since connecting. Grbl keeps G92 in RAM only and a soft reset clears
     /// it, so the stop puts it back from here.
     origin: Option<[f32; 3]>,
+    /// 设为原点 was pressed since connecting: every job first travels (pen up) to that origin,
+    /// wherever the pen was jogged to meanwhile.
+    zeroed: bool,
     /// Last work XY seen during a job (resume: where the head was).
     last_at: Option<(f32, f32)>,
     /// 多色绘制: the pen in the holder (black at job start).
@@ -435,7 +438,7 @@ impl Actor {
     fn handle(&mut self, c: Command) -> Result<()> {
         match c {
             Command::Connect(t) => {
-                (self.link, self.origin) = (None, None);
+                (self.link, self.origin, self.zeroed) = (None, None, false);
                 let (link, port) = (self.opener)(&t)?;
                 self.target = Some(t);
                 self.link = Some(link);
@@ -476,6 +479,7 @@ impl Actor {
                         // Z keeps its offset (the pen heights are absolute work Z); the board
                         // reports the new WCO in its next status, which records all three axes.
                         self.cmd("G92 X0 Y0")?;
+                        self.zeroed = true;
                         if let Some(st) = self.poll_status(|st| st.wco.is_some())? {
                             self.origin = st.wco;
                         }
@@ -500,6 +504,15 @@ impl Actor {
         self.last_mpos = None;
         self.last_at = None;
         self.pen_held = BLACK;
+        // After 设为原点, start from that origin (pen up), wherever the pen was jogged to since.
+        if self.zeroed
+            && let Err(e) = self.park()
+        {
+            return match e {
+                Error::Io(_) | Error::Serial(_) => self.fail(e, Some(job.first_page), Some(0)),
+                e => self.emit(Event::JobEnded { outcome: JobOutcome::Failed(describe(&e)), page: job.first_page, line: 0 }),
+            };
+        }
         self.run_pages(&job, 0, None);
     }
 
@@ -1047,6 +1060,35 @@ mod tests {
         assert!(f.lines.contains(&"G92 X0 Y0".to_string()));
         assert_eq!(&f.lines[f.lines.len() - 4..], ["$X", "G92 X3.000 Y5.000 Z2.500", "G1G90 Z0 F8000", "G90G0 X0Y0"]);
         drop(f);
+        h.send(Command::Shutdown);
+    }
+
+    /// 设为原点, then jog away: the job must first lift the pen and travel to the remembered
+    /// origin, so writing never starts from wherever the pen was jogged to.
+    #[test]
+    fn job_after_jog_travels_to_the_remembered_origin_first() {
+        let (h, ev, fake) = start(Fake { status: "<Idle|MPos:10.000,20.000,0.000|WCO:10.000,20.000,0.000>".into(), ..Default::default() });
+        wait_for(&ev, |e| matches!(e, Event::Connected { .. }));
+        h.send(Command::Zero);
+        h.send(Command::Jog { dx: 5.0, dy: -3.0, feed: 1000.0 });
+        h.send(Command::Run(Job { pages: vec![page(3)], ..Default::default() }));
+        assert!(matches!(wait_for(&ev, |e| matches!(e, Event::JobEnded { .. })), Event::JobEnded { outcome: JobOutcome::Done, .. }));
+        let f = fake.lock().unwrap();
+        let jog = f.lines.iter().position(|l| l.starts_with("$J=")).expect("jog sent");
+        assert_eq!(&f.lines[jog + 1..jog + 4], ["G1G90 Z0 F8000", "G90G0 X0Y0", "G1 X0.000 Y0.000 F3000"]);
+        drop(f);
+        h.send(Command::Shutdown);
+    }
+
+    /// Without 设为原点 in this session the job starts as before, with its own first line.
+    #[test]
+    fn job_without_an_origin_starts_with_its_first_line() {
+        let (h, ev, fake) = start(Fake::default());
+        wait_for(&ev, |e| matches!(e, Event::Connected { .. }));
+        h.send(Command::Jog { dx: 5.0, dy: -3.0, feed: 1000.0 });
+        h.send(Command::Run(Job { pages: vec![page(3)], ..Default::default() }));
+        wait_for(&ev, |e| matches!(e, Event::JobEnded { .. }));
+        assert_eq!(fake.lock().unwrap().lines[2], "G1 X0.000 Y0.000 F3000");
         h.send(Command::Shutdown);
     }
 

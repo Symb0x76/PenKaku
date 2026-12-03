@@ -322,9 +322,27 @@ fn report(doc: &layout::Document, text: &str, out: Option<&std::path::Path>) -> 
     })
 }
 
+/// The `write` program. `zero`: work coords start at the pen's current position (`G92 X0 Y0`).
+/// Otherwise the board's remembered origin (an earlier 设为原点) holds: the body's leading pen-up
+/// is followed by a rapid to it, so writing never starts from wherever the pen was jogged to.
+fn job_gcode(body: String, zero: bool) -> String {
+    if zero {
+        return format!("G92 X0 Y0\n{body}");
+    }
+    let (pen_up, rest) = body.split_once('\n').unwrap_or((&body, ""));
+    format!("{pen_up}\n{}\n{rest}", penkaku_core::profile::PARK)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_travels_to_the_remembered_origin_unless_zeroing_here() {
+        let body = "G1G90 Z0 F8000\nG0 X10.000 Y50.000\n".to_string();
+        assert_eq!(job_gcode(body.clone(), false), "G1G90 Z0 F8000\nG90G0 X0Y0\nG0 X10.000 Y50.000\n");
+        assert_eq!(job_gcode(body, true), "G92 X0 Y0\nG1G90 Z0 F8000\nG0 X10.000 Y50.000\n");
+    }
 
     #[test]
     fn compare_sheet_stacks_one_band_per_font() {
@@ -694,11 +712,7 @@ fn main() -> penkaku_core::Result<()> {
                 }
                 return Ok(());
             }
-            let mut gcode = gcode::emit_document(&doc, &penkaku_core::profile::DeviceProfile::default());
-            if zero {
-                // Zero work coords at the pen's current position so absolute moves are local.
-                gcode.insert_str(0, "G92 X0 Y0\n");
-            }
+            let gcode = job_gcode(gcode::emit_document(&doc, &penkaku_core::profile::DeviceProfile::default()), zero);
             match &out {
                 Some(path) => std::fs::write(path, &gcode)?,
                 None if port.is_none() && ip.is_none() => print!("{gcode}"),

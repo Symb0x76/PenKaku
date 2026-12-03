@@ -186,6 +186,31 @@ mod tests {
         assert_eq!(g.read_line().unwrap().as_deref(), Some("<Idle|MPos:11.000,-4.000,0.000|FS:0,0>"));
     }
 
+    /// PENKAKU_FAKE end to end: 设为原点, jog away, write — the board is first sent pen up and
+    /// back to the origin, before any page line.
+    #[core::prelude::v1::test]
+    fn job_after_jog_goes_back_to_the_origin_first() {
+        use penkaku_device::device::{self, Command, Dir, Event, Job, JobOutcome, Target};
+        let (h, ev, _join) = device::spawn(opener(Duration::ZERO));
+        h.send(Command::Connect(Target::Serial { port: None, baud: 115_200 }));
+        h.send(Command::Zero);
+        h.send(Command::Jog { dx: 3.0, dy: -2.0, feed: 1500.0 });
+        h.send(Command::Run(Job { pages: vec!["G1G90 Z0 F8000\nG0 X10.000 Y5.000\n".into()], ..Default::default() }));
+        let mut tx = Vec::new();
+        let outcome = loop {
+            match ev.recv_blocking().expect("actor alive") {
+                Event::Log { dir: Dir::Tx, line } => tx.push(line),
+                Event::JobEnded { outcome, .. } => break outcome,
+                Event::Error(e) => panic!("{e}"),
+                _ => {}
+            }
+        };
+        h.send(Command::Shutdown);
+        assert_eq!(outcome, JobOutcome::Done);
+        let jog = tx.iter().position(|l| l.starts_with("$J=")).expect("jog sent");
+        assert_eq!(&tx[jog + 1..jog + 3], ["G1G90 Z0 F8000", "G90G0 X0Y0"], "{tx:?}");
+    }
+
     #[core::prelude::v1::test]
     fn stores_settings_and_resets() {
         let mut g = SimGrbl::new(Duration::ZERO);

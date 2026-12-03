@@ -401,6 +401,20 @@ fn run_autotest(handle: AnyWindowHandle, app: Entity<PenKakuApp>, cx: &mut App) 
                 cx.update(|cx| device.read(cx).send(C::Zero));
                 cx.background_executor().timer(pause(600)).await;
                 jog_ok = jogged && x().is_some_and(|x| x.abs() < 0.01) && cx.update(|cx| app.read(cx).sheet_change.is_some());
+                // Then wander off: the next job must travel back to that origin before writing.
+                cx.update(|cx| device.read(cx).send(C::Jog { dx: 3.0, dy: -2.0, feed: 1500.0 }));
+                cx.background_executor().timer(pause(600)).await;
+            }
+            if k == 1 {
+                // The Tx lines right after the last jog: pen up, rapid to the origin (the page
+                // lines themselves are streamed, not logged).
+                let after_jog: Vec<String> = cx.update(|cx| {
+                    let log = &device.read(cx).log;
+                    let tx: Vec<&String> = log.iter().filter(|(d, _)| *d == penkaku_device::device::Dir::Tx).map(|(_, l)| l).collect();
+                    let jog = tx.iter().rposition(|l| l.starts_with("$J=")).map_or(tx.len(), |j| j + 1);
+                    tx[jog..].iter().take(2).map(|l| l.to_string()).collect()
+                });
+                println!("AUTOTEST_ORIGIN after_jog={after_jog:?}");
             }
         }
         let card_after = cx.update(|cx| app.read(cx).sheet_change);

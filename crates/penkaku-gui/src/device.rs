@@ -68,7 +68,7 @@ pub struct DevicePanel {
     pub connected: Option<String>,
     connecting: bool,
     pub status: Option<GrblStatus>,
-    log: VecDeque<(Dir, String)>,
+    pub(crate) log: VecDeque<(Dir, String)>,
     ports: Vec<PortInfo>,
     /// `None` = auto-detect the ChiXie board (survives the USB-drop COM renumbering).
     port: Option<String>,
