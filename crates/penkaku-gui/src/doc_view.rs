@@ -16,7 +16,7 @@ use std::time::Duration;
 use penkaku_core::config::{PageSettings, Settings};
 use penkaku_doc::EditDoc;
 use penkaku_core::handwriting::StyleFile;
-use penkaku_template::Template;
+use penkaku_template::{Template, TemplateKind, table::Background};
 use penkaku_core::font::Font;
 use penkaku_core::font::fix;
 use penkaku_core::font::fontset::RunFonts;
@@ -191,7 +191,35 @@ impl Geom {
     }
 }
 
+/// The original form belongs to the screen, never to the document or its pen paths.
+struct PageBackground {
+    placement: Background,
+    image: Arc<RenderImage>,
+}
+
+impl PageBackground {
+    fn load(template: Option<&Template>, assets: &std::path::Path) -> Vec<Option<Self>> {
+        let Some(TemplateKind::Table(table)) = template.map(|t| &t.kind) else {
+            return Vec::new();
+        };
+        table.pages.iter().map(|page| {
+            let placement = page.background.as_ref()?;
+            let grey = image::open(assets.join(&placement.file)).ok()?.to_luma8();
+            let image = crate::templates_view::render_grey(&grey, placement.opacity);
+            Some(Self { placement: placement.clone(), image })
+        }).collect()
+    }
+
+    fn paint(&self, window: &mut Window, paper: Bounds<Pixels>, zoom: f32) {
+        let bg = &self.placement;
+        let origin = paper.origin + point(px(bg.x * zoom), px(bg.y * zoom));
+        let rect = Bounds::new(origin, size(px(bg.w * zoom), px(bg.h * zoom)));
+        let _ = window.paint_image(paper, rect, Corners::default(), self.image.clone(), 0, false);
+    }
+}
+
 pub struct DocView {
+    backgrounds: Arc<Vec<Option<PageBackground>>>,
     doc: EditDoc,
     layout: Arc<Document>,
     /// Pen colour per char, computed with the layout.
@@ -245,6 +273,7 @@ impl DocView {
             layout: Arc::new(Document::default()),
             ink_of: Arc::default(),
             paths: Rc::default(),
+            backgrounds: Arc::default(),
             deform_cache: Arc::default(),
             has_font: false,
             focus,
@@ -321,6 +350,9 @@ impl DocView {
             if self.layout_key.as_ref().is_none_or(|k| k.0 != key.0) {
                 // New fonts: cached glyphs are keyed by address, start over.
                 self.deform_cache = Arc::default();
+            }
+            if self.layout_key.as_ref().is_none_or(|old| old.3 != key.3) {
+                self.backgrounds = Arc::new(PageBackground::load(key.3.as_ref(), &st.template_lib.assets));
             }
             self.layout_key = Some(key);
             self.relayout(cx);
@@ -1019,7 +1051,9 @@ impl Render for DocView {
         let marked = self.doc.marked();
         let show_caret = focused && self.caret_visible && sel.is_empty();
         let zoom = self.zoom;
-        let show_guides = cx.global::<AppState>().settings.ui.show_guides;
+        let ui_settings = &cx.global::<AppState>().settings.ui;
+        let show_guides = ui_settings.show_guides;
+        let backgrounds = ui_settings.show_table_background.then(|| self.backgrounds.clone());
         let origin_pt = self.origin_point(cx);
         let geom_out = self.geom.clone();
         let menu_geom = self.geom.clone();
@@ -1117,6 +1151,12 @@ impl Render for DocView {
                             // Word's sheet: soft drop shadow on the grey desk.
                             window.paint_drop_shadows(paper, Corners::default(), &page_shadow);
                             window.paint_quad(fill(paper, gpui_kit::white()));
+                            if let Some(pages) = &backgrounds
+                                && !pages.is_empty()
+                                && let Some(bg) = &pages[k % pages.len()]
+                            {
+                                bg.paint(window, paper, g.zoom);
+                            }
                             let ruled = layout_doc.pages.get(k).is_some_and(|p| !p.guides.is_empty());
                             if !ruled {
                                 let (l, t, r, b) = page.margins;

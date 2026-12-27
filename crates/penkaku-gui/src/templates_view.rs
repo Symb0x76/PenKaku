@@ -18,6 +18,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 mod import;
+pub(crate) use import::render_grey;
 mod table;
 
 use crate::doc_view::paint_guides;
