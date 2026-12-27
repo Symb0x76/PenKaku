@@ -262,6 +262,21 @@ impl Settings {
                     s.ui.theme = ThemePreference::Dark;
                 }
                 s.ui.dark = false;
+                // 落笔深度校准文件: resolve against the settings directory and load the grid.
+                if let Some(file) = s.device.profile.depth_calibration_file.clone() {
+                    let p = if file.is_absolute() {
+                        file
+                    } else {
+                        path.parent().unwrap_or_else(|| Path::new(".")).join(file)
+                    };
+                    match crate::depth::DepthCalibration::load(&p) {
+                        Ok(cal) if cal.applies_to(s.device.profile.device_type, s.device.profile.axis_map) => {
+                            s.device.profile.depth_calibration = Some(Box::new(cal));
+                        }
+                        Ok(_) => log::warn!("depth calibration {}: device type / axis map mismatch; ignored", p.display()),
+                        Err(e) => log::warn!("depth calibration {}: {e}", p.display()),
+                    }
+                }
                 Ok(s)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
@@ -566,6 +581,36 @@ stroke_deform_degree=1
         assert!(!text.lines().any(|l| l.trim_start().starts_with("dark =")), "{text}");
         let back: Settings = toml::from_str(&text).unwrap();
         assert_eq!(back.ui.theme, ThemePreference::Light);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn depth_calibration_file_loads_with_settings_and_missing_file_is_tolerated() {
+        let dir = std::env::temp_dir().join(format!("penkaku-cfg-depth-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings_path = dir.join("settings.toml");
+        let mut pts = Vec::new();
+        for &y in &[-100.0f32, -50.0, 0.0] {
+            for &x in &[0.0f32, 50.0, 100.0] {
+                pts.push((x, y, if x == 0.0 && y == 0.0 { 0.2 } else { 0.0 }));
+            }
+        }
+        let (cal, _) = crate::depth::DepthCalibration::from_probe("测试机", crate::profile::AxisMap::default(), &pts).unwrap();
+        let file = crate::depth::DEPTH_CALIBRATION_FILE;
+        cal.save(&dir.join(file)).unwrap();
+        let mut s = Settings::default();
+        s.device.profile.depth_calibration_file = Some(file.into());
+        s.save(&settings_path).unwrap();
+        let loaded = Settings::load(&settings_path).unwrap();
+        assert!(loaded.device.profile.depth_calibration.is_some());
+        // The runtime grid is not duplicated into settings.toml.
+        let raw = std::fs::read_to_string(&settings_path).unwrap();
+        assert!(!raw.contains("depths"), "{raw}");
+        // Deleting the file leaves the path but disables calibration without failing to load.
+        std::fs::remove_file(dir.join(file)).unwrap();
+        let missing = Settings::load(&settings_path).unwrap();
+        assert!(missing.device.profile.depth_calibration_file.is_some());
+        assert!(missing.device.profile.depth_calibration.is_none());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

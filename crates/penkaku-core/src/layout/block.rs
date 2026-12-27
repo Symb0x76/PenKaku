@@ -3,7 +3,7 @@
 //! are tagged to the [`OBJECT`] char except cell text, which keeps its own chars.
 
 use super::pen::Pen;
-use super::{Align, Block, CharBox, CharStyle, Document, EM_UNITS, Flow, LineInfo, PageBox, PageParams, Para, PictureSlot, Ruling, layout_pass, table_cells};
+use super::{Align, Block, CharBox, CharStyle, Document, EM_UNITS, Flow, FrameLine, LineInfo, PageBox, PageParams, Para, PictureSlot, Ruling, TableFrame, layout_pass, table_cells};
 use crate::diagram::{self, mermaid};
 use crate::font::fontset::Glyphs;
 use crate::handwriting::{SALT_FRAME, rng_for};
@@ -315,11 +315,16 @@ fn frame(pen: &mut Pen, part: &Part, xs: &[f32], i: usize, id: u64, k: &mut u64)
     let mut lines: Vec<Vec<Pt>> = part.ys.iter().map(|&y| vec![(x0, oy - y), (x0 + w, oy - y)]).collect();
     lines.extend(xs.iter().map(|&x| vec![(x0 + x, oy - top), (x0 + x, oy - bottom)]));
     let page = if part.page == pen.page_ix { &mut pen.page } else { &mut pen.doc.pages[part.page] };
+    let mut frame_lines = Vec::with_capacity(lines.len());
     for l in lines {
         *k += 1;
+        let stroke = page.strokes.len();
+        let (a, b) = (l[0], *l.last().unwrap_or(&l[0]));
         page.strokes.push(waver(p, &l, sub_id(id, *k)));
         page.stroke_chars.push(i);
+        frame_lines.push(FrameLine { stroke, a, b });
     }
+    pen.doc.table_frames.push(TableFrame { page: part.page, anchor: i, lines: frame_lines });
 }
 
 /// `framed`: draw the borders (框线); without them only the cells' text is written, in place.

@@ -387,9 +387,21 @@ pub fn icon_btn(id: impl Into<ElementId>, icon: IconName, tip: impl Into<SharedS
     Button::new(id).ghost().xsmall().icon(Icon::new(icon).with_size(px(15.))).tooltip(tip)
 }
 
-/// Up to three small controls stacked vertically.
+/// Small controls in columns of at most three rows. More than three wrap to a second
+/// column so they never overflow the fixed ribbon height (the caller keeps items in order).
 pub fn stack(items: impl IntoIterator<Item = AnyElement>) -> Div {
-    v_flex().gap_0p5().justify_center().children(items.into_iter().map(|it| row().child(it)))
+    let mut cols: Vec<Vec<AnyElement>> = Vec::new();
+    for item in items {
+        if cols.last().is_none_or(|c| c.len() == 3) {
+            cols.push(Vec::new());
+        }
+        cols.last_mut().expect("just pushed").push(item);
+    }
+    let col = |items: Vec<AnyElement>| v_flex().gap_0p5().justify_center().children(items.into_iter().map(|it| row().child(it)));
+    if cols.len() <= 1 {
+        return col(cols.pop().unwrap_or_default());
+    }
+    h_flex().gap_1().items_center().justify_center().children(cols.into_iter().map(col))
 }
 
 /// A captioned ribbon group followed by a short inset divider, with an optional ↘ launcher.

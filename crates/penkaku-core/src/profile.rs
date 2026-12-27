@@ -126,6 +126,11 @@ pub struct DeviceProfile {
     pub tip_taper: Option<TipTaper>,
     /// 字符轻重: pen-down Z moves this much per step (更轻Ⅰ = −1 step). 0 = ignore 轻重.
     pub press_step: f32,
+    /// 落笔深度校准文件（相对设置目录或绝对路径）。校准时写入，书写时自动载入下方网格。
+    pub depth_calibration_file: Option<std::path::PathBuf>,
+    /// 已载入的机器网格校准（运行期数据，不写回 settings.toml；换笔只重做单点落笔校准）。
+    #[serde(skip)]
+    pub depth_calibration: Option<Box<crate::depth::DepthCalibration>>,
 }
 
 /// 笔锋: over the last `len_mm` of a stroke, Z moves linearly from `pen_down_z` to `z_end`, so a
@@ -275,6 +280,8 @@ impl Default for DeviceProfile {
             pen_change: PenChange::default(),
             tip_taper: None,
             press_step: PRESS_STEP,
+            depth_calibration_file: None,
+            depth_calibration: None,
         }
     }
 }

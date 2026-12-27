@@ -5,7 +5,7 @@
 
 use std::fmt::Write as _;
 
-use penkaku_core::profile::DeviceProfile;
+use penkaku_core::profile::{DeviceProfile, PathPlan};
 use penkaku_output as gcode;
 use penkaku_core::layout::{Guide, Page, Stroke};
 
@@ -76,8 +76,9 @@ const GAP: f32 = 2.0;
 const EPS: f32 = 0.01;
 
 /// Draw the ruling: collinear touching segments merged into one stroke; horizontal lines top to
-/// bottom, then vertical lines left to right, each row reversing direction (boustrophedon) so
-/// travel between lines stays short; dashed guides drawn as dashes.
+/// bottom, then vertical lines left to right. Direction follows `path_plan`:
+/// 之字型 starts every line at its left/top, 弓字型 alternates lines, 自动最近 starts each line
+/// at the endpoint nearest the pen's previous end. Dashed guides are drawn as dashes.
 pub fn ruling(guides: &[Guide], d: &DeviceProfile) -> String {
     let horizontal = |g: &Guide| (g.a.1 - g.b.1).abs() < EPS;
     let vertical = |g: &Guide| (g.a.0 - g.b.0).abs() < EPS && !horizontal(g);
@@ -98,17 +99,69 @@ pub fn ruling(guides: &[Guide], d: &DeviceProfile) -> String {
     let cols = lines(&vertical, |g| g.a.0, |p| p.1);
 
     let mut strokes: Vec<Stroke> = Vec::new();
+    let mut pen = (0.0f32, 0.0f32);
+    let nearer = |pen: (f32, f32), a: (f32, f32), b: (f32, f32)| {
+        let dist = |p: (f32, f32)| (p.0 - pen.0).hypot(p.1 - pen.1);
+        dist(a) <= dist(b)
+    };
     // Rows: top (largest y) first.
     for (k, &(y, a, b, dashed)) in rows.iter().rev().enumerate() {
-        let (from, to) = if k % 2 == 0 { (a, b) } else { (b, a) };
-        strokes.extend(pieces(from, to, dashed).into_iter().map(|(s, e)| vec![(s, y), (e, y)]));
+        let (left, right) = ((a, y), (b, y));
+        let (from, to) = match d.path_plan {
+            PathPlan::Raster => (left, right),
+            PathPlan::Serpentine => {
+                if k % 2 == 0 {
+                    (left, right)
+                } else {
+                    (right, left)
+                }
+            }
+            PathPlan::Nearest => {
+                if nearer(pen, left, right) {
+                    (left, right)
+                } else {
+                    (right, left)
+                }
+            }
+        };
+        let mut end = from;
+        for (s, e) in pieces(from.0, to.0, dashed) {
+            strokes.push(vec![(s, y), (e, y)]);
+            end = (e, y);
+        }
+        pen = end;
     }
+    // Columns: left to right; a is the bottom y and b the top y.
     for (k, &(x, a, b, dashed)) in cols.iter().enumerate() {
-        let (from, to) = if k % 2 == 0 { (b, a) } else { (a, b) };
-        strokes.extend(pieces(from, to, dashed).into_iter().map(|(s, e)| vec![(x, s), (x, e)]));
+        let (top, bottom) = ((x, b), (x, a));
+        let (from, to) = match d.path_plan {
+            PathPlan::Raster => (top, bottom),
+            PathPlan::Serpentine => {
+                if k % 2 == 0 {
+                    (top, bottom)
+                } else {
+                    (bottom, top)
+                }
+            }
+            PathPlan::Nearest => {
+                if nearer(pen, top, bottom) {
+                    (top, bottom)
+                } else {
+                    (bottom, top)
+                }
+            }
+        };
+        let mut end = from;
+        for (s, e) in pieces(from.1, to.1, dashed) {
+            strokes.push(vec![(x, s), (x, e)]);
+            end = (x, e);
+        }
+        pen = end;
     }
     for g in guides.iter().filter(|g| !horizontal(g) && !vertical(g)) {
-        strokes.push(vec![g.a, g.b]);
+        let (a, b) = if d.path_plan == PathPlan::Nearest && nearer(pen, g.b, g.a) { (g.b, g.a) } else { (g.a, g.b) };
+        strokes.push(vec![a, b]);
+        pen = b;
     }
     gcode::emit(&page_of(strokes), d)
 }
@@ -190,14 +243,22 @@ mod tests {
     }
 
     #[test]
-    fn ruling_merges_and_alternates() {
+    fn ruling_merges_and_follows_path_plan() {
         // Two halves of the top row, one lower row, one column.
         let guides = [seg((0.0, -10.0), (50.0, -10.0)), seg((50.0, -10.0), (100.0, -10.0)), seg((0.0, -20.0), (100.0, -20.0)), seg((30.0, -10.0), (30.0, -20.0))];
-        let g = ruling(&guides, &d());
-        assert_eq!(g.matches("G1G90 Z2").count(), 3, "{g}");
-        let travels: Vec<&str> = g.lines().filter(|l| l.starts_with("G0")).collect();
-        // Row 1 left→right, row 2 right→left, then the column top→bottom.
-        assert_eq!(travels, ["G0 X0.000 Y-10.000", "G0 X100.000 Y-20.000", "G0 X30.000 Y-10.000"]);
+        let travels = |plan: PathPlan| {
+            let mut p = d();
+            p.path_plan = plan;
+            let g = ruling(&guides, &p);
+            assert_eq!(g.matches("G1G90 Z2").count(), 3, "{g}");
+            g.lines().filter(|l| l.starts_with("G0")).map(str::to_owned).collect::<Vec<_>>()
+        };
+        // 之字型: every row starts on the left; columns top to bottom.
+        assert_eq!(travels(PathPlan::Raster), ["G0 X0.000 Y-10.000", "G0 X0.000 Y-20.000", "G0 X30.000 Y-10.000"]);
+        // 弓字型: alternate rows / columns.
+        assert_eq!(travels(PathPlan::Serpentine), ["G0 X0.000 Y-10.000", "G0 X100.000 Y-20.000", "G0 X30.000 Y-10.000"]);
+        // 自动最近: start every line at the end nearest where the pen stopped.
+        assert_eq!(travels(PathPlan::Nearest), ["G0 X0.000 Y-10.000", "G0 X100.000 Y-20.000", "G0 X30.000 Y-20.000"]);
     }
 
     #[test]

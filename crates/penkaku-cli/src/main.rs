@@ -138,6 +138,9 @@ enum Cmd {
         /// see crates/penkaku-cli/src/marks.rs). Alignment needs a page, so it only shows in `pdf`
         #[arg(long)]
         marks: Option<PathBuf>,
+        /// 落笔深度校准网格文件 (depth_calibration.toml); Z follows the machine grid
+        #[arg(long)]
+        depth_calibration: Option<PathBuf>,
     },
     /// Lay text out on a ruled A4 page and write it as PDF (导出 PDF; offline, glyph JSON font)
     Pdf {
@@ -618,7 +621,7 @@ fn main() -> penkaku_core::Result<()> {
             }
         }
         Cmd::Write {
-            text, font_id, blob_file, key_file, font_json, out, scale, font_size, style, seed, no_jitter, deform, origin_x, origin_y, zero, port, ip, json, dry_run, marks,
+            text, font_id, blob_file, key_file, font_json, out, scale, font_size, style, seed, no_jitter, deform, origin_x, origin_y, zero, port, ip, json, dry_run, marks, depth_calibration,
         } => {
             if json && !dry_run && out.is_none() && port.is_none() && ip.is_none() {
                 return Err(penkaku_core::Error::Config("--json needs --out, --dry-run or a device: the G-code would share stdout".into()));
@@ -660,7 +663,15 @@ fn main() -> penkaku_core::Result<()> {
                 }
                 return Ok(());
             }
-            let gcode = job_gcode(gcode::emit_document(&doc, &penkaku_core::profile::DeviceProfile::default()), zero);
+            let mut profile = penkaku_core::profile::DeviceProfile::default();
+            if let Some(path) = &depth_calibration {
+                let cal = penkaku_core::depth::DepthCalibration::load(path)?;
+                if !cal.applies_to(profile.device_type, profile.axis_map) {
+                    return Err(penkaku_core::Error::Config(format!("{} 与当前设备类型或轴映射不匹配", path.display())));
+                }
+                profile.depth_calibration = Some(Box::new(cal));
+            }
+            let gcode = job_gcode(gcode::emit_document(&doc, &profile), zero);
             match &out {
                 Some(path) => std::fs::write(path, &gcode)?,
                 None if port.is_none() && ip.is_none() => print!("{gcode}"),

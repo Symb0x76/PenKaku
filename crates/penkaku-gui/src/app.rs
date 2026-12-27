@@ -1070,8 +1070,8 @@ impl PenKakuApp {
     fn on_device_event(&mut self, ev: DevEvent, window: &mut Window, cx: &mut Context<Self>) {
         // 落笔校准 / 局部重写 are not document writing jobs: leave the break point alone.
         let job = self.device.read(cx).job;
-        let (calibrating, local_rewrite) = (job.is_some_and(|j| j.calibration), job.is_some_and(|j| j.local_rewrite));
-        let transient = calibrating || local_rewrite;
+        let (calibrating, local_rewrite, depth_probe, depth_verify) = (job.is_some_and(|j| j.calibration), job.is_some_and(|j| j.local_rewrite), job.is_some_and(|j| j.depth_probe), job.is_some_and(|j| j.depth_verify));
+        let transient = calibrating || local_rewrite || depth_probe || depth_verify;
         let at = if transient {
             None
         } else {
@@ -1086,7 +1086,7 @@ impl PenKakuApp {
             if local_rewrite {
                 self.resume.clear_meta();
             }
-        } else if !calibrating {
+        } else if !calibrating && !depth_probe && !depth_verify {
             match &ev {
                 DevEvent::Progress { page, done, .. } => {
                     let id = self.resume.writing_char_id(*page, *done);

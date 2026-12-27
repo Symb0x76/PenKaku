@@ -436,6 +436,24 @@ pub struct CellInfo {
     pub overflow_from: Option<usize>,
 }
 
+/// One stroke of an inline table frame: its index in that page's `strokes` and its original
+/// endpoints (layout coordinates) before any output-order reversal.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrameLine {
+    pub stroke: usize,
+    pub a: (f32, f32),
+    pub b: (f32, f32),
+}
+
+/// An inline table's frame strokes on one page (a table split across pages has one group per
+/// page part), tagged by its anchor char.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableFrame {
+    pub page: usize,
+    pub anchor: usize,
+    pub lines: Vec<FrameLine>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Document {
     pub pages: Vec<Page>,
@@ -457,6 +475,8 @@ pub struct Document {
     pub grid: bool,
     /// Table forms: every filled cell, in writing order.
     pub cells: Vec<CellInfo>,
+    /// Inline table frame strokes per page, in layout order (for path-plan ordering in output).
+    pub table_frames: Vec<TableFrame>,
     /// Objects that could not be drawn: (anchor char index, message), e.g. a Mermaid syntax error.
     pub block_errors: Vec<(usize, String)>,
     /// The spaces left for pictures, in text order (the picture sheet prints them at these sizes).

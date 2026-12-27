@@ -3,7 +3,7 @@
 //! only the emitter maps them to machine axes.
 
 use penkaku_core::config::Settings;
-use penkaku_core::layout::{Document, Page};
+use penkaku_core::layout::{Document, FrameLine, Page, TableFrame};
 use penkaku_core::profile::{BLACK, Origin, PageRotation, PathPlan, Rgb};
 
 /// Paper and margins (mm: left, top, right, bottom), as in `PageSettings`.
@@ -68,6 +68,7 @@ impl OutputOptions {
 /// the G-code stays byte-identical to the layout's.
 pub fn plan(doc: &Document, k: usize, o: &OutputOptions) -> Page {
     let mut page = doc.pages[k].clone();
+    let frames: Vec<&TableFrame> = doc.table_frames.iter().filter(|f| f.page == k).collect();
     let turn = o.rotation.turns(k);
     let (ox, oy) = o.sheet.origin_point(o.origin);
     let (w, h) = o.sheet.frame();
@@ -76,13 +77,13 @@ pub fn plan(doc: &Document, k: usize, o: &OutputOptions) -> Page {
         // ChiXie3 reverses a row's text, not a grid's cells: 弓字型 leaves 作文格 pages as they
         // are (captured 2026-11-17, docs/protocol.md).
         PathPlan::Serpentine if doc.grid => {}
-        PathPlan::Serpentine => order_rows(doc, &mut page, (0.0, 0.0), |row, _, _, _| row % 2 == 1),
+        PathPlan::Serpentine => order_rows(doc, &mut page, (0.0, 0.0), &frames, PathPlan::Serpentine, |row, _, _, _| row % 2 == 1),
         PathPlan::Nearest => {
             // The pen starts at the origin; in layout mm that is the origin point, turned with
             // the page (the 180° turn is its own inverse).
             let start = if turn { (w - ox, -h - oy) } else { (ox, oy) };
             let d = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).hypot(a.1 - b.1);
-            order_rows(doc, &mut page, start, |_, pen, fwd, back| d(pen, back) < d(pen, fwd));
+            order_rows(doc, &mut page, start, &frames, PathPlan::Nearest, |_, pen, fwd, back| d(pen, back) < d(pen, fwd));
         }
     }
     if turn || (ox, oy) != (0.0, 0.0) {
@@ -168,30 +169,106 @@ fn reorder(page: &mut Page, order: &[usize]) {
 /// count) written in turn, each left to right unless `reverse(row, pen, fwd, back)` says right to
 /// left. `pen` is where the previous row ended (`start` before the first); `fwd` / `back` are the
 /// row's first point written either way. Each character's strokes keep their order.
-fn order_rows(doc: &Document, page: &mut Page, start: (f32, f32), mut reverse: impl FnMut(usize, (f32, f32), (f32, f32), (f32, f32)) -> bool) {
+///
+/// Inline table frame strokes belong to their anchor's line group; they are ordered as complete
+/// horizontal lines (top to bottom) then vertical lines (left to right), with directions and
+/// alternating/nearest choices following the same `plan` (like 绘制框架线), instead of being
+/// treated as one reversible text character.
+fn first_stroke(page: &Page, ix: &[usize]) -> Option<(f32, f32)> {
+    ix.iter().find_map(|&i| page.strokes[i].first().copied())
+}
+
+fn last_stroke(page: &Page, ix: &[usize]) -> Option<(f32, f32)> {
+    ix.iter().rev().find_map(|&i| page.strokes[i].last().copied())
+}
+
+fn order_rows(
+    doc: &Document,
+    page: &mut Page,
+    start: (f32, f32),
+    frames: &[&TableFrame],
+    plan: PathPlan,
+    mut reverse: impl FnMut(usize, (f32, f32), (f32, f32), (f32, f32)) -> bool,
+) {
     if page.stroke_chars.len() != page.strokes.len() {
         return;
     }
     let line_of = |c: usize| doc.boxes.get(c).map_or(0, |b| b.line);
+    let mut frame_of: Vec<Option<(usize, usize)>> = vec![None; page.strokes.len()];
+    for (g, f) in frames.iter().enumerate() {
+        for (li, l) in f.lines.iter().enumerate() {
+            if let Some(slot) = frame_of.get_mut(l.stroke) {
+                *slot = Some((g, li));
+            }
+        }
+    }
     let mut order: Vec<usize> = (0..page.strokes.len()).collect();
     // Stable: a character's strokes stay in writing order.
     order.sort_by_key(|&i| (line_of(page.stroke_chars[i]), page.stroke_chars[i]));
-    let first = |ix: &[usize]| ix.iter().find_map(|&i| page.strokes[i].first().copied());
-    let last = |ix: &[usize]| ix.iter().rev().find_map(|&i| page.strokes[i].last().copied());
     let mut out = Vec::with_capacity(order.len());
     let mut pen = start;
     for (row, ix) in order.chunk_by(|&a, &b| line_of(page.stroke_chars[a]) == line_of(page.stroke_chars[b])).enumerate() {
+        // Inline table frame group(s): draw complete horizontal lines top→bottom then vertical
+        // lines left→right, with directions following the plan (like 绘制框架线). Separate rows
+        // and columns restart the Serpentine alternation; multiple frame parts can share an
+        // anchor when a table splits into ruled-template columns.
+        if ix.iter().all(|&k| matches!(frame_of.get(k), Some(Some(_)))) {
+            let mut groups: Vec<usize> = Vec::new();
+            for &k in ix {
+                if let Some(Some((g, _))) = frame_of.get(k).copied()
+                    && !groups.contains(&g)
+                {
+                    groups.push(g);
+                }
+            }
+            let dist = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).hypot(a.1 - b.1);
+            for g in groups {
+                let lines = &frames[g].lines;
+                let horizontal = |l: &FrameLine| (l.a.1 - l.b.1).abs() < 1e-4;
+                let mut hs: Vec<usize> = (0..lines.len()).filter(|&j| horizontal(&lines[j])).collect();
+                let mut vs: Vec<usize> = (0..lines.len()).filter(|&j| !horizontal(&lines[j])).collect();
+                hs.sort_by(|&a, &b| lines[b].a.1.total_cmp(&lines[a].a.1));
+                vs.sort_by(|&a, &b| lines[a].a.0.total_cmp(&lines[b].a.0));
+                for (k, &j) in hs.iter().enumerate() {
+                    let l = &lines[j];
+                    let forward = match plan {
+                        PathPlan::Raster => true,
+                        PathPlan::Serpentine => k % 2 == 0,
+                        PathPlan::Nearest => dist(pen, l.a) <= dist(pen, l.b),
+                    };
+                    if !forward {
+                        page.strokes[l.stroke].reverse();
+                    }
+                    out.push(l.stroke);
+                    pen = if forward { l.b } else { l.a };
+                }
+                for (k, &j) in vs.iter().enumerate() {
+                    let l = &lines[j];
+                    let forward = match plan {
+                        PathPlan::Raster => true,
+                        PathPlan::Serpentine => k % 2 == 0,
+                        PathPlan::Nearest => dist(pen, l.a) <= dist(pen, l.b),
+                    };
+                    if !forward {
+                        page.strokes[l.stroke].reverse();
+                    }
+                    out.push(l.stroke);
+                    pen = if forward { l.b } else { l.a };
+                }
+            }
+            continue;
+        }
         // The row's characters, each a run of its strokes.
         let chars: Vec<&[usize]> = ix.chunk_by(|&a, &b| page.stroke_chars[a] == page.stroke_chars[b]).collect();
-        let fwd = first(ix).unwrap_or(pen);
-        let back = chars.iter().rev().find_map(|c| first(c)).unwrap_or(pen);
+        let fwd = first_stroke(page, ix).unwrap_or(pen);
+        let back = chars.iter().rev().find_map(|c| first_stroke(page, c)).unwrap_or(pen);
         let at = out.len();
         if reverse(row, pen, fwd, back) {
             chars.iter().rev().for_each(|c| out.extend_from_slice(c));
         } else {
             out.extend_from_slice(ix);
         }
-        pen = last(&out[at..]).unwrap_or(pen);
+        pen = last_stroke(page, &out[at..]).unwrap_or(pen);
     }
     reorder(page, &out);
 }
@@ -316,6 +393,73 @@ mod tests {
         assert_eq!(write(&d, 0, &colours, false, &opts()), Written { page: d.pages[0].clone(), ..Default::default() });
         // A one-colour page still names its pen, so the device can ask for it.
         assert_eq!(write(&d, 0, &[], true, &opts()).pens, vec![(0, BLACK)]);
+    }
+
+    #[test]
+    fn inline_table_frame_lines_follow_path_plan() {
+        use penkaku_core::layout::CharBox;
+        let strokes = vec![
+            vec![(0.0, 0.0), (100.0, 0.0)],
+            vec![(0.0, -10.0), (100.0, -10.0)],
+            vec![(0.0, 0.0), (0.0, -10.0)],
+            vec![(100.0, 0.0), (100.0, -10.0)],
+        ];
+        let lines = vec![
+            FrameLine { stroke: 0, a: (0.0, 0.0), b: (100.0, 0.0) },
+            FrameLine { stroke: 1, a: (0.0, -10.0), b: (100.0, -10.0) },
+            FrameLine { stroke: 2, a: (0.0, 0.0), b: (0.0, -10.0) },
+            FrameLine { stroke: 3, a: (100.0, 0.0), b: (100.0, -10.0) },
+        ];
+        let doc = Document {
+            pages: vec![Page { strokes: strokes.clone(), stroke_chars: vec![0; 4], ..Default::default() }],
+            boxes: vec![CharBox { page: 0, line: 0, x0: 0.0, x1: 0.0 }],
+            table_frames: vec![TableFrame { page: 0, anchor: 0, lines }],
+            ..Default::default()
+        };
+        // 之字型 keeps the canonical left→right / top→bottom order.
+        assert_eq!(plan(&doc, 0, &opts()).strokes, strokes);
+        let serp = plan(&doc, 0, &OutputOptions { path_plan: PathPlan::Serpentine, ..opts() }).strokes;
+        assert_eq!(serp[0], strokes[0]);
+        assert_eq!(serp[1], vec![(100.0, -10.0), (0.0, -10.0)]);
+        assert_eq!(serp[2], strokes[2]);
+        assert_eq!(serp[3], vec![(100.0, -10.0), (100.0, 0.0)]);
+        let near = plan(&doc, 0, &OutputOptions { path_plan: PathPlan::Nearest, ..opts() }).strokes;
+        assert_eq!(near[0], strokes[0]);
+        assert_eq!(near[1], vec![(100.0, -10.0), (0.0, -10.0)]);
+        assert_eq!(near[2], vec![(0.0, -10.0), (0.0, 0.0)]);
+        assert_eq!(near[3], strokes[3]);
+    }
+
+    #[test]
+    fn serpentine_table_frame_restarts_vertical_alternation() {
+        use penkaku_core::layout::CharBox;
+        let mut strokes = Vec::new();
+        let mut lines = Vec::new();
+        for y in [0.0, -10.0, -20.0] {
+            let stroke = strokes.len();
+            strokes.push(vec![(0.0, y), (100.0, y)]);
+            lines.push(FrameLine { stroke, a: (0.0, y), b: (100.0, y) });
+        }
+        for x in [0.0, 50.0, 100.0] {
+            let stroke = strokes.len();
+            strokes.push(vec![(x, 0.0), (x, -20.0)]);
+            lines.push(FrameLine { stroke, a: (x, 0.0), b: (x, -20.0) });
+        }
+        let doc = Document {
+            pages: vec![Page { strokes: strokes.clone(), stroke_chars: vec![0; 6], ..Default::default() }],
+            boxes: vec![CharBox { page: 0, line: 0, x0: 0.0, x1: 0.0 }],
+            table_frames: vec![TableFrame { page: 0, anchor: 0, lines }],
+            ..Default::default()
+        };
+        let out = plan(&doc, 0, &OutputOptions { path_plan: PathPlan::Serpentine, ..opts() }).strokes;
+        // 3 horizontal lines: h0 forward, h1 reversed, h2 forward.
+        assert_eq!(out[0], strokes[0]);
+        assert_eq!(out[1], vec![(100.0, -10.0), (0.0, -10.0)]);
+        assert_eq!(out[2], strokes[2]);
+        // Vertical alternation starts over: v0 top→bottom, v1 reversed, v2 top→bottom.
+        assert_eq!(out[3], strokes[3]);
+        assert_eq!(out[4], vec![(50.0, -20.0), (50.0, 0.0)]);
+        assert_eq!(out[5], strokes[5]);
     }
 
     #[test]

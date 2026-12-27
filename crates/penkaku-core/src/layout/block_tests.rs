@@ -74,6 +74,13 @@ fn inline_table_draws_its_frame_and_puts_cells_in_place() {
     let frame = tagged(&doc, 2);
     assert_eq!(frame.len(), 6);
     assert!(frame.iter().all(|s| s.len() == 2));
+    let tf = doc.table_frames.first().expect("one inline table frame group");
+    assert_eq!((tf.page, tf.anchor, tf.lines.len()), (0, 2, 6));
+    for line in &tf.lines {
+        let stroke = &doc.pages[0].strokes[line.stroke];
+        assert_eq!(doc.pages[0].stroke_chars[line.stroke], 2);
+        assert_eq!((stroke.first(), stroke.last()), (Some(&line.a), Some(&line.b)));
+    }
     // The table starts on the second line (10 mm down); rows are one line (10 mm) tall.
     let (top, bottom) = frame.iter().fold((f32::MAX, f32::MIN), |(a, b), s| (a.min(y_span(s).0), b.max(y_span(s).1)));
     assert_eq!((top, bottom), (10.0, 30.0));

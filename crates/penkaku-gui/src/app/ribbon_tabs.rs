@@ -1043,10 +1043,18 @@ impl PenKakuApp {
                         },
                         small("pen-calib-ribbon", "落笔校准…", IconName::PencilLine)
                             .disabled(!connected || running)
-                            .tooltip("画一排深浅不同的线，点选最合适的一条来设定落笔高度")
+                            .tooltip("画一排深浅不同的线，点选最合适的一条来设定落笔高度；换笔后只需重做此校准")
                             .on_click(cx.listener(|t, _: &ClickEvent, w, cx| {
                                 t.show_device_pane();
                                 t.device.update(cx, |d, cx| d.open_pen_calibration(w, cx));
+                            }))
+                            .into_any_element(),
+                        small("depth-calib-ribbon", "深度校准…", IconName::Grid3x3)
+                            .disabled(!connected || running)
+                            .tooltip("3×3 网格测量机器底板倾斜；换笔后只需重做单点落笔校准")
+                            .on_click(cx.listener(|t, _: &ClickEvent, w, cx| {
+                                t.show_device_pane();
+                                t.device.update(cx, |d, cx| d.open_depth_calibration(w, cx));
                             }))
                             .into_any_element(),
                         small("ruling", "绘制框架线", IconName::Grid3x3)

@@ -471,6 +471,13 @@ impl DeviceParams {
                     .child(row("落笔指令", Input::new(&self.custom_down).small().into_any_element()))
             })
             .child(div().text_xs().text_color(muted).child(format!("抬笔：{}　落笔：{}", p.pen_up_cmd(), p.pen_down_cmd())))
+            .when(p.device_type == DeviceType::StepperPenUp, |el| {
+                let cal = match &p.depth_calibration {
+                    Some(c) => format!("已启用 {}×{} 网格（{}）", c.xs.len(), c.ys.len(), p.depth_calibration_file.as_ref().map(|f| f.display().to_string()).unwrap_or_default()),
+                    None => "未启用".into(),
+                };
+                el.child(div().text_xs().text_color(muted).child(format!("落笔深度校准：{cal}；换笔后重做「落笔校准」即可，网格无需重做。")))
+            })
             .child(row("书写优化", self.route_menu(&p, cx)))
             .when(p.device_type == DeviceType::StepperPenUp, |el| el.child(row("笔锋(实验)", self.taper_menu(&p, cx))))
             .child(row("路径规划", plan_el))

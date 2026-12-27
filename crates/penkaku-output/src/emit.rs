@@ -10,7 +10,10 @@
 
 use std::fmt::Write;
 
-use penkaku_core::layout::{Document, Page};
+use penkaku_core::layout::{Document, Page, Stroke};
+use penkaku_core::depth::DepthCalibration;
+use penkaku_core::font::fontset::Glyphs;
+use penkaku_core::font::Glyph;
 use penkaku_core::profile::{DeviceProfile, DeviceType, PenChange, PenSlot, Rgb, num};
 
 use crate::plan::Written;
@@ -69,14 +72,14 @@ impl PageCode {
 
 /// `emit` with the line index of every stroke start.
 pub fn emit_mapped(page: &Page, d: &DeviceProfile) -> PageCode {
-    emit_runs(page, &[], &|_| None, d)
+    emit_runs(page, &[], &|_| None, d, true)
 }
 
 /// A written page (see [`crate::plan::write`]) with its pen stops or changer macros and each
 /// stroke's 字符轻重.
 pub fn emit_written(w: &Written, d: &DeviceProfile) -> PageCode {
     let z = |k: usize| w.press.get(k).copied().filter(|&p| p != 0.0 && d.supports_press()).map(|p| d.pen_down_z_at(p));
-    emit_runs(&w.page, &w.pens, &z, d)
+    emit_runs(&w.page, &w.pens, &z, d, true)
 }
 
 /// Spacing (mm) of the 落笔校准 lines.
@@ -98,7 +101,7 @@ pub fn depth_ladder(zs: &[f32], d: &DeviceProfile) -> PageCode {
         })
         .collect();
     let page = Page { strokes, ..Default::default() };
-    emit_runs(&page, &[], &|k| zs.get(k).copied(), d)
+    emit_runs(&page, &[], &|k| zs.get(k).copied(), d, true)
 }
 
 /// The automatic changer's macro in front of a run: put the held pen back, pick the next one.
@@ -143,7 +146,8 @@ fn taper_points(s: &[P], len: f32, z0: f32, z1: f32) -> Vec<(P, Option<f32>)> {
 
 /// `runs`: (stroke index, colour) where each colour run starts; empty = one pen, no changes.
 /// `z_of(k)`: stroke `k`'s own pen-down Z (字符轻重, 落笔校准); `None` = the profile's.
-fn emit_runs(page: &Page, runs: &[(usize, Rgb)], z_of: &dyn Fn(usize) -> Option<f32>, d: &DeviceProfile) -> PageCode {
+/// `calibrate`: apply the profile's 网格落笔深度校准 (false for calibration/probe patterns).
+fn emit_runs(page: &Page, runs: &[(usize, Rgb)], z_of: &dyn Fn(usize) -> Option<f32>, d: &DeviceProfile, calibrate: bool) -> PageCode {
     let slots: &[PenSlot] = match &d.pen_change {
         PenChange::Auto { slots } => slots,
         PenChange::Manual => &[],
@@ -151,6 +155,8 @@ fn emit_runs(page: &Page, runs: &[(usize, Rgb)], z_of: &dyn Fn(usize) -> Option<
     let (mut pens, mut held) = (Vec::new(), None);
     // 笔锋 needs a Z axis that moves continuously: stepper lift only.
     let taper = d.tip_taper.filter(|_| d.device_type == DeviceType::StepperPenUp);
+    let cal: Option<&DepthCalibration> = calibrate.then(|| d.depth_calibration.as_deref().filter(|c| c.applies_to(d.device_type, d.axis_map))).flatten();
+    let away = if d.pen_down_z >= d.pen_up_z { 1.0 } else { -1.0 };
     let (up, down) = (d.pen_up_cmd(), d.pen_down_cmd());
     let dwell = (d.pause_after_down_s > 0.0).then(|| format!("G4 P{}", num(d.pause_after_down_s)));
     let mut g = String::new();
@@ -175,6 +181,30 @@ fn emit_runs(page: &Page, runs: &[(usize, Rgb)], z_of: &dyn Fn(usize) -> Option<
         let pts = improved.as_deref().unwrap_or(stroke);
         let own = z_of(k).filter(|_| d.device_type != DeviceType::CustomZ);
         let z_down = own.unwrap_or(d.pen_down_z);
+        if let Some(cal) = cal {
+            // 落笔深度校准: add the bilinear machine-grid offset to every point; taper values
+            // are kept as offsets from z_down so both can be combined.
+            let zs: Vec<(P, Option<f32>)> = match taper {
+                Some(t) => taper_points(pts, t.len_mm, 0.0, t.z_end - z_down),
+                None => pts.iter().map(|&p| (p, None)).collect(),
+            };
+            for (i, &(p, add)) in zs.iter().enumerate() {
+                let (mx, my) = if d.axis_map.is_identity() { p } else { d.axis_map.apply(p) };
+                let z = z_down + away * cal.offset_depth(mx, my) + add.unwrap_or(0.0);
+                if i == 0 {
+                    let _ = writeln!(g, "G0 X{mx:.3} Y{my:.3}");
+                    let _ = writeln!(g, "G1G90 Z{} F{:.0}", num(z), d.travel_speed);
+                    if let Some(w) = &dwell {
+                        let _ = writeln!(g, "{w}");
+                    }
+                    let _ = writeln!(g, "G1 X{mx:.3} Y{my:.3} F{:.0}", d.write_speed);
+                } else {
+                    let _ = writeln!(g, "G1 X{mx:.3} Y{my:.3} Z{} F{:.0}", num(z), d.write_speed);
+                }
+            }
+            let _ = writeln!(g, "{up} F{:.0}", d.travel_speed);
+            continue;
+        }
         let down: std::borrow::Cow<str> = match own {
             Some(z) => format!("G1G90 Z{}", num(z)).into(),
             None => down.as_str().into(),
@@ -202,6 +232,168 @@ fn emit_runs(page: &Page, runs: &[(usize, Rgb)], z_of: &dyn Fn(usize) -> Option<
         let _ = writeln!(g, "{up} F{:.0}", d.travel_speed);
     }
     PageCode { text: g, stroke_lines, pens }
+}
+
+/// 深度校准探针: one short line per level at each grid station; `levels` are depth offsets
+/// (mm, positive = deeper) around `d.pen_down_z`, from shallow to deep. Calibration and taper
+/// are disabled so the pattern measures raw depth against the current base.
+pub const DEPTH_PROBE_GAP_MM: f32 = 2.0;
+pub const DEPTH_PROBE_LINE_MM: f32 = 8.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProbeStation {
+    pub x: f32,
+    pub y: f32,
+    /// Horizontal direction of the probe lines (inward from the frame edge: +1 or -1).
+    pub dir_x: f32,
+    /// Vertical stacking direction of the levels (inward: +1 or -1).
+    pub dir_y: f32,
+}
+
+/// 3×3 (or `cols × rows`) probe stations at 0%/50%/100% of the writable frame in work coords,
+/// with lines extending inward so no inset is needed. Logical coords before `AxisMap`.
+pub fn probe_stations(sheet: &crate::Sheet, origin: penkaku_core::profile::Origin, cols: usize, rows: usize) -> Vec<ProbeStation> {
+    let (w, h) = sheet.frame();
+    let (ox, oy) = sheet.origin_point(origin);
+    let (left, top) = (0.0 - ox, 0.0 - oy);
+    (0..rows)
+        .flat_map(|r| {
+            let fy = if rows <= 1 { 0.5 } else { r as f32 / (rows - 1) as f32 };
+            (0..cols).map(move |c| {
+                let fx = if cols <= 1 { 0.5 } else { c as f32 / (cols - 1) as f32 };
+                let dir_x = if cols > 1 && c == cols - 1 { -1.0 } else { 1.0 };
+                let dir_y = if rows > 1 && r == rows - 1 { 1.0 } else { -1.0 };
+                ProbeStation { x: left + fx * w, y: top - fy * h, dir_x, dir_y }
+            })
+        })
+        .collect()
+}
+
+/// G-code for the depth calibration probe: at every station, `levels.len()` short lines stacked
+/// inward, drawn shallow to deep. Numbering is always top-to-bottom 1..9: the bottom row stacks
+/// inward (upwards), so its level positions are reversed while strokes are still emitted
+/// shallow-to-deep. Ignores path planning, route smoothing, existing depth calibration and taper.
+pub fn depth_probe(stations: &[ProbeStation], levels: &[f32], d: &DeviceProfile) -> PageCode {
+    let mut strokes = Vec::with_capacity(stations.len() * levels.len());
+    let mut offsets = Vec::with_capacity(strokes.capacity());
+    for s in stations {
+        for (i, &level) in levels.iter().enumerate() {
+            let len = if i % 4 == 0 { DEPTH_PROBE_LINE_MM * 1.5 } else { DEPTH_PROBE_LINE_MM };
+            let slot = if s.dir_y > 0.0 { levels.len() - 1 - i } else { i };
+            let y = s.y + s.dir_y * slot as f32 * DEPTH_PROBE_GAP_MM;
+            strokes.push(vec![(s.x, y), (s.x + s.dir_x * len, y)]);
+            offsets.push(level);
+        }
+    }
+    let mut profile = d.clone();
+    profile.tip_taper = None;
+    profile.depth_calibration = None;
+    // The probe is a fixed station-major pattern: no path reordering and no route smoothing /
+    // resampling may change the order or shape of its marker lines.
+    profile.path_plan = Default::default();
+    profile.route = Default::default();
+    let away = if profile.pen_down_z >= profile.pen_up_z { 1.0 } else { -1.0 };
+    let z = move |k: usize| offsets.get(k).map(|&off| profile.pen_down_z + away * off);
+    emit_runs(&Page { strokes, ..Default::default() }, &[], &z, &profile, false)
+}
+
+/// 深度校准验证: write a short multi-character sample (more strokes than 永, smaller size) at
+/// the 3×3 regions, aligned toward the outer edges of the writable frame so calibration is
+/// checked near the edges/corners as well as the centre. Falls back to a crossed mark when no
+/// sample glyph is available. The current calibration is applied to every point.
+fn verify_strokes(sheet: &crate::Sheet, origin: penkaku_core::profile::Origin, font: &(impl Glyphs + ?Sized)) -> Vec<Stroke> {
+    let (w, h) = sheet.frame();
+    let (ox, oy) = sheet.origin_point(origin);
+    let (left, top) = (0.0 - ox, 0.0 - oy);
+    let (right, bottom) = (left + w, top - h);
+    let (cw, ch) = (w / 3.0, h / 3.0);
+    let margin = 2.0f32.min(cw * 0.08).min(ch * 0.08).max(0.5);
+    let max_h = (cw.min(ch) * 0.24).clamp(4.0, 12.0);
+    let max_w = (cw - 2.0 * margin).max(4.0);
+
+    let glyphs: Vec<&Glyph> = ["乌蒙地插", "乌蒙", "永", "一"]
+        .into_iter()
+        .find_map(|text| {
+            let gs: Vec<&Glyph> = text.chars().filter_map(|c| font.glyph(c, c as u64)).filter(|g| g.strokes.iter().any(|st| !st.is_empty())).collect();
+            (!gs.is_empty()).then_some(gs)
+        })
+        .unwrap_or_default();
+
+    let mut strokes: Vec<Stroke> = Vec::new();
+    if !glyphs.is_empty() {
+        let mut raw: Vec<Stroke> = Vec::new();
+        let (mut cursor, mut x0, mut y0, mut x1, mut y1) = (0.0f32, f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for g in &glyphs {
+            for st in &g.strokes {
+                if st.is_empty() {
+                    continue;
+                }
+                let line: Stroke = st.iter().map(|&(x, y)| (cursor + x, y)).collect();
+                for &(x, y) in &line {
+                    x0 = x0.min(x);
+                    y0 = y0.min(y);
+                    x1 = x1.max(x);
+                    y1 = y1.max(y);
+                }
+                raw.push(line);
+            }
+            cursor += g.advance.max(0.0);
+        }
+        if x1.is_finite() && y1.is_finite() && (x1 - x0) + (y1 - y0) > 1e-3 {
+            let (bw, bh) = (x1 - x0, y1 - y0);
+            let scale = (max_h / bh.max(1e-3)).min(max_w / bw.max(1e-3));
+            let (sw, sh) = (bw * scale, bh * scale);
+            for r in 0..3 {
+                for c in 0..3 {
+                    let left_x = match c {
+                        0 => left + margin,
+                        2 => right - margin - sw,
+                        _ => left + (c as f32 + 0.5) * cw - sw / 2.0,
+                    };
+                    let top_y = match r {
+                        0 => top - margin,
+                        2 => bottom + margin + sh,
+                        _ => top - (r as f32 + 0.5) * ch + sh / 2.0,
+                    };
+                    for line in &raw {
+                        strokes.push(line.iter().map(|&(x, y)| (left_x + (x - x0) * scale, top_y - (y - y0) * scale)).collect());
+                    }
+                }
+            }
+        }
+    }
+    if strokes.is_empty() {
+        let r = (max_h * 0.35).max(1.0);
+        for row in 0..3 {
+            for col in 0..3 {
+                let cx = match col {
+                    0 => left + margin + r,
+                    2 => right - margin - r,
+                    _ => left + (col as f32 + 0.5) * cw,
+                };
+                let cy = match row {
+                    0 => top - margin - r,
+                    2 => bottom + margin + r,
+                    _ => top - (row as f32 + 0.5) * ch,
+                };
+                strokes.extend([
+                    vec![(cx - r, cy), (cx + r, cy)],
+                    vec![(cx, cy - r), (cx, cy + r)],
+                    vec![(cx - r, cy + r), (cx + r, cy - r)],
+                    vec![(cx - r, cy - r), (cx + r, cy + r)],
+                ]);
+            }
+        }
+    }
+    strokes
+}
+
+pub fn depth_verify(sheet: &crate::Sheet, origin: penkaku_core::profile::Origin, font: &(impl Glyphs + ?Sized), d: &DeviceProfile) -> PageCode {
+    let strokes = verify_strokes(sheet, origin, font);
+    let mut profile = d.clone();
+    profile.tip_taper = None;
+    profile.route = Default::default();
+    emit_runs(&Page { strokes, ..Default::default() }, &[], &|_| None, &profile, true)
 }
 
 /// A self-contained program for the SD card (上传SD卡书写): mm and absolute mode first, then the
@@ -282,6 +474,140 @@ mod tests {
         assert_eq!(emit_written(&w, &custom).text, emit(&w.page, &custom));
         // All standard: no press vector, byte-identical output.
         assert!(w.clone().with_press(&[0.0; 3]).press.is_empty());
+    }
+
+    fn grid_calibration() -> DepthCalibration {
+        use penkaku_core::profile::AxisMap as Map;
+        DepthCalibration {
+            version: 1,
+            device: "测试机".into(),
+            axis_map: Map::default(),
+            xs: vec![0.0, 100.0],
+            ys: vec![-100.0, 0.0],
+            depths: vec![vec![0.0, 0.2], vec![0.0, 0.1]],
+        }
+    }
+
+    #[test]
+    fn depth_calibration_adds_bilinear_z_to_each_point() {
+        let page = Page { strokes: vec![vec![(0.0, 0.0), (100.0, 0.0)]], ..Default::default() };
+        let d = DeviceProfile { depth_calibration: Some(Box::new(grid_calibration())), ..Default::default() };
+        let out = emit(&page, &d);
+        assert_eq!(
+            out,
+            "G1G90 Z0 F8000\nG0 X0.000 Y0.000\nG1G90 Z2 F8000\nG1 X0.000 Y0.000 F3000\n\
+             G1 X100.000 Y0.000 Z2.1 F3000\nG1G90 Z0 F8000\n"
+        );
+        // Enabled only for a matching stepper lift.
+        let servo = DeviceProfile { device_type: DeviceType::ServoPenUp, depth_calibration: Some(Box::new(grid_calibration())), ..Default::default() };
+        assert_eq!(emit(&page, &servo), emit(&page, &DeviceProfile::default()));
+        let mismatch = DeviceProfile {
+            axis_map: AxisMap { invert_x: true, ..Default::default() },
+            depth_calibration: Some(Box::new(grid_calibration())),
+            ..Default::default()
+        };
+        assert_eq!(emit(&page, &mismatch), emit(&page, &DeviceProfile { axis_map: AxisMap { invert_x: true, ..Default::default() }, ..Default::default() }));
+        // Inverted lift: a deeper offset moves the Z value the other way.
+        let inv = DeviceProfile { pen_up_z: 5.0, pen_down_z: 2.0, depth_calibration: Some(Box::new(grid_calibration())), ..Default::default() };
+        assert!(emit(&page, &inv).contains("G1 X100.000 Y0.000 Z1.9 F3000"), "{}", emit(&page, &inv));
+    }
+
+    #[test]
+    fn depth_calibration_stacks_on_press_and_taper() {
+        let mut w = two_colour_page();
+        w.pens.clear();
+        w.page.strokes = vec![vec![(0.0, 0.0), (100.0, 0.0)]];
+        w.page.stroke_chars = vec![0];
+        let w = w.with_press(&[1.0]);
+        // press +0.2 (base 2.2) and grid +0.1 at the end; no taper.
+        let d = DeviceProfile { depth_calibration: Some(Box::new(grid_calibration())), ..Default::default() };
+        let out = emit_written(&w, &d).text;
+        assert!(out.contains("G1G90 Z2.2 F8000"), "{out}");
+        assert!(out.contains("G1 X100.000 Y0.000 Z2.3 F3000"), "{out}");
+        // Taper offsets combine with the grid offset (tail rises by 1.5 mm).
+        use penkaku_core::profile::TipTaper;
+        let dt = DeviceProfile { depth_calibration: Some(Box::new(grid_calibration())), tip_taper: Some(TipTaper { len_mm: 1.0, z_end: 0.5 }), ..Default::default() };
+        let out = emit_written(&w, &dt).text;
+        assert!(out.contains("G1G90 Z2.2 F8000"), "{out}");
+        assert!(out.contains("Z0.6"), "{out}");
+        assert!(out.contains("Z2.299"), "{out}");
+    }
+
+    #[test]
+    fn depth_probe_draws_9_by_9_ignore_calibration_and_stack_inward() {
+        use penkaku_core::profile::Origin;
+        let levels = penkaku_core::depth::depth_probe_levels();
+        assert_eq!(levels.len(), 9);
+        assert_eq!((levels[0], levels[4], levels[8]), (-0.8, 0.0, 0.8));
+        let sheet = crate::Sheet { paper: (160.0, 200.0), margins: (10.0, 10.0, 10.0, 10.0) };
+        let stations = probe_stations(&sheet, Origin::Frame, 3, 3);
+        assert_eq!(stations.len(), 9);
+        assert_eq!(stations[0], ProbeStation { x: 0.0, y: 0.0, dir_x: 1.0, dir_y: -1.0 });
+        assert_eq!(stations[2], ProbeStation { x: 140.0, y: 0.0, dir_x: -1.0, dir_y: -1.0 });
+        assert_eq!(stations[8], ProbeStation { x: 140.0, y: -180.0, dir_x: -1.0, dir_y: 1.0 });
+        let d = DeviceProfile { depth_calibration: Some(Box::new(grid_calibration())), ..Default::default() };
+        let pc = depth_probe(&stations, &levels, &d);
+        assert_eq!(pc.stroke_lines.len(), 81);
+        let plain = DeviceProfile { depth_calibration: None, ..d.clone() };
+        assert_eq!(pc.text, depth_probe(&stations, &levels, &plain).text, "probe ignores saved calibration");
+        let downs: Vec<&str> = pc.text.lines().filter(|l| l.starts_with("G1G90 Z") && !l.starts_with("G1G90 Z0 ")).collect();
+        assert_eq!(downs.len(), 81);
+        assert_eq!(downs[0], "G1G90 Z1.2 F8000");
+        assert_eq!(downs[4], "G1G90 Z2 F8000");
+        assert_eq!(downs[8], "G1G90 Z2.8 F8000");
+    }
+
+    #[test]
+    fn depth_probe_ignores_path_plan_and_route_smoothing() {
+        use penkaku_core::path::{RouteImprove, RouteMode};
+        use penkaku_core::profile::PathPlan;
+        let sheet = crate::Sheet { paper: (160.0, 200.0), margins: (10.0, 10.0, 10.0, 10.0) };
+        let stations = probe_stations(&sheet, penkaku_core::profile::Origin::Frame, 3, 3);
+        let levels = penkaku_core::depth::depth_probe_levels();
+        let plain = DeviceProfile::default();
+        let mut d = plain.clone();
+        d.path_plan = PathPlan::Nearest;
+        d.route = RouteImprove { mode: RouteMode::Uniform, value: 0.2 };
+        let pc = depth_probe(&stations, &levels, &d);
+        assert_eq!(pc.text, depth_probe(&stations, &levels, &plain).text);
+        assert_eq!(pc.stroke_lines, depth_probe(&stations, &levels, &plain).stroke_lines);
+        // Fixed order: stations row-major, levels shallow -> deep (longer markers on 1/5/9).
+        let g0: Vec<&str> = pc.text.lines().filter(|l| l.starts_with("G0 ")).collect();
+        assert_eq!(g0.len(), 81);
+        assert_eq!(g0[0], "G0 X0.000 Y0.000", "top-left level 1 starts at the top edge");
+        // Bottom row stacks upward but numbering still reads top-to-bottom 1..9.
+        assert_eq!(g0[54], "G0 X0.000 Y-164.000", "bottom-left level 1 is at the top of its stack");
+        assert_eq!(g0[62], "G0 X0.000 Y-180.000", "bottom-left level 9 is at the bottom edge");
+        assert!(pc.text.lines().filter(|l| l.starts_with("G1 X")).count() == 81 * 2, "2 points per line, no resampling");
+    }
+
+    #[test]
+    fn depth_verify_writes_multi_char_samples_near_frame_edges_with_calibration() {
+        use penkaku_core::font::{Font, Glyph};
+        use penkaku_core::profile::Origin;
+        use std::collections::HashMap;
+        let sheet = crate::Sheet { paper: (160.0, 200.0), margins: (10.0, 10.0, 10.0, 10.0) };
+        let glyph = Glyph { advance: 5.0, strokes: vec![vec![(0.0, 0.0), (5.0, 0.0)], vec![(2.0, 1.0), (2.0, 4.0)]] };
+        let font = Font { glyphs: HashMap::from([('乌', glyph.clone()), ('蒙', glyph)]) };
+        let strokes = verify_strokes(&sheet, Origin::Frame, &font);
+        assert_eq!(strokes.len(), 36, "9 sites × 2 chars × 2 strokes");
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for &(x, y) in strokes.iter().flatten() {
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x);
+            y1 = y1.max(y);
+        }
+        // Outer samples sit ~2 mm inside the writable frame edges (not region centres).
+        assert!((x0 - 2.0).abs() < 1e-3 && (x1 - 138.0).abs() < 1e-3, "{x0}..{x1}");
+        assert!((y0 + 178.0).abs() < 1e-3 && (y1 + 2.0).abs() < 1e-3, "{y0}..{y1}");
+        let d = DeviceProfile { depth_calibration: Some(Box::new(grid_calibration())), ..Default::default() };
+        let pc = depth_verify(&sheet, Origin::Frame, &font, &d);
+        assert_eq!(pc.stroke_lines.len(), 36);
+        assert!(pc.text.lines().any(|l| l.starts_with("G1 X") && l.contains(" Z2.")), "calibration applied");
+        // Missing glyphs fall back to a crossed mark: 9 × 4 strokes.
+        let empty = Font::default();
+        assert_eq!(verify_strokes(&sheet, Origin::Frame, &empty).len(), 36);
     }
 
     #[test]
