@@ -30,7 +30,7 @@ fn assets_dir(cx: &App) -> PathBuf {
     cx.global::<AppState>().template_lib.assets.clone()
 }
 
-fn render_grey(grey: &GrayImage, opacity: f32) -> Arc<RenderImage> {
+pub(crate) fn render_grey(grey: &GrayImage, opacity: f32) -> Arc<RenderImage> {
     let a = (opacity.clamp(0.0, 1.0) * 255.0) as u8;
     // gpui wants BGRA, straight alpha.
     let buf: Vec<u8> = grey.as_raw().iter().flat_map(|&g| [g, g, g, a]).collect();

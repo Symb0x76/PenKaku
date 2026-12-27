@@ -1102,6 +1102,11 @@ impl PenKakuApp {
                             t.edit_settings(cx, |st| st.settings.ui.show_guides = !show_guides);
                         }))
                         .into_any_element(),
+                    ribbon::toggle("table-background", "底图", IconName::File, ui.show_table_background, "显示表格模板的原始背景，仅供对位，不会写出")
+                        .on_click(cx.listener(|t, _: &ClickEvent, _w, cx| {
+                            t.edit_settings(cx, |st| st.settings.ui.show_table_background = !st.settings.ui.show_table_background);
+                        }))
+                        .into_any_element(),
                     ribbon::toggle("line-numbers", "行号", IconName::ListOrdered, ui.line_numbers, "在每行左侧显示行号")
                         .on_click(cx.listener(move |t, _: &ClickEvent, _w, cx| {
                             t.edit_settings(cx, |st| st.settings.ui.line_numbers = !st.settings.ui.line_numbers);

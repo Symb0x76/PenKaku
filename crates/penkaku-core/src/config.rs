@@ -135,6 +135,8 @@ pub struct UiSettings {
     pub locale: String,
     /// Draw template ruling (rows / grid) in the editor.
     pub show_guides: bool,
+    /// Show the original form behind handwriting in the document editor only.
+    pub show_table_background: bool,
     /// 双页: two pages side by side in the editor.
     pub double_page: bool,
     /// 行号 in the left margin (preview only).
@@ -169,7 +171,7 @@ impl Default for PageSettings {
 
 impl Default for UiSettings {
     fn default() -> Self {
-        Self { dark: false, locale: "zh-CN".into(), show_guides: true, double_page: false, line_numbers: false, page_numbers: false, print_text: true, print_background: true }
+        Self { dark: false, locale: "zh-CN".into(), show_guides: true, show_table_background: true, double_page: false, line_numbers: false, page_numbers: false, print_text: true, print_background: true }
     }
 }
 
