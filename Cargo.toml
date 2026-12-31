@@ -62,6 +62,13 @@ image = { version = "0.25.10", default-features = false, features = ["png"] }
 # ships stays responsive, while our own crates keep fast incremental compiles.
 [profile.dev.package."*"]
 opt-level = 2
+# gpui-component's NumberInput tracks the InputState focus handle on both its frame and its
+# inner editor; gpui-pre's debug-only "set_focus called more than once in a single frame"
+# assertion aborts the window as soon as a NumberInput (字号, 行距, …) is focused while a
+# UIA client is attached. Release builds only warn and continue, so dependencies use release
+# assertions in dev too (the gpui crates also gate shared APIs on `debug_assertions` and must
+# agree with each other).
+debug-assertions = false
 
 [profile.release]
 opt-level = 3     # Maximum optimization (release default)

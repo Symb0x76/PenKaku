@@ -956,7 +956,19 @@ pub fn read(bytes: &[u8]) -> Result<Loaded, Error> {
         attach_pictures(&mut zip, &mut doc);
         return Ok(Loaded { doc, seed: Some(ex.seed) });
     }
-    let chars = parsed.into_iter().enumerate().map(|(i, (ch, attrs))| Char { ch, id: i as u64, attrs }).collect();
+    // A foreign Word file describes headings with point sizes (w:sz) on top of bold. A pen
+    // writes at the page's 字号 and 标题 already scales itself; keeping Word's per-run point
+    // sizes would make headings larger by an arbitrary factor and survive 标题 being turned
+    // off (the size lives in a different attribute). Our own documents keep their sizes in
+    // the extras part above; foreign runs take the page's uniform size.
+    let chars = parsed
+        .into_iter()
+        .enumerate()
+        .map(|(i, (ch, mut attrs))| {
+            attrs.size_pt = None;
+            Char { ch, id: i as u64, attrs }
+        })
+        .collect();
     let mut doc = Document::from_loaded(chars, paras).ok_or_else(|| Error::Xml("inconsistent paragraphs".into()))?;
     attach_pictures(&mut zip, &mut doc);
     Ok(Loaded { doc, seed: None })
@@ -1050,6 +1062,25 @@ mod tests {
         assert_eq!(l.doc.ids(), &[0, 1, 2, 3, 4]);
         assert_eq!(l.seed, None);
         assert_eq!(l.doc.paras().iter().map(|p| p.align).collect::<Vec<_>>(), vec![Align::Right, Align::Right, Align::Left]);
+    }
+
+    #[test]
+    fn foreign_word_heading_sizes_do_not_survive_as_run_sizes() {
+        let mut z = ZipWriter::new(Cursor::new(Vec::new()));
+        z.start_file("word/document.xml", SimpleFileOptions::default()).unwrap();
+        z.write_all(
+            br#"<w:document xmlns:w="x"><w:body><w:p><w:rPr><w:b/><w:sz w:val="32"/></w:rPr><w:r><w:rPr><w:b/><w:sz w:val="32"/></w:rPr><w:t>H</w:t></w:r></w:p><w:p><w:r><w:rPr><w:sz w:val="21"/></w:rPr><w:t>b</w:t></w:r></w:p></w:body></w:document>"#,
+        )
+        .unwrap();
+        let bytes = z.finish().unwrap().into_inner();
+        let mut d = crate::EditDoc::from_document(read(&bytes).unwrap().doc);
+        assert!(d.document().attrs(0).title);
+        assert_eq!((d.document().attrs(0).size_pt, d.document().attrs(2).size_pt), (None, None));
+        // Selecting all, 设为标题 then cancelling 标题 leaves one body size for the whole text.
+        d.select_range(0..3);
+        d.toggle_attr(|a| a.title, |a, on| a.title = on);
+        d.toggle_attr(|a| a.title, |a, on| a.title = on);
+        assert!((0..3).all(|i| { let a = d.document().attrs(i); !a.title && a.size_pt.is_none() }));
     }
 
     #[test]

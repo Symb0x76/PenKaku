@@ -109,6 +109,9 @@ enum Cmd {
         /// see crates/penkaku-cli/src/marks.rs). Alignment needs a page, so it only shows in `pdf`
         #[arg(long)]
         marks: Option<PathBuf>,
+        /// 落笔深度校准网格文件 (depth_calibration.toml); Z follows the machine grid
+        #[arg(long)]
+        depth_calibration: Option<PathBuf>,
     },
     /// Lay text out on a ruled A4 page and write it as PDF (导出 PDF)
     Pdf {
@@ -302,95 +305,6 @@ fn job_gcode(body: String, zero: bool) -> String {
     }
     let (pen_up, rest) = body.split_once('\n').unwrap_or((&body, ""));
     format!("{pen_up}\n{}\n{rest}", penkaku_core::profile::PARK)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn local_font_options_accept_signed_ids_and_a_single_source() {
-        let Cmd::Write { font, .. } = Cli::try_parse_from(["cli", "write", "A", "--font-id", "-123"]).unwrap().cmd else { panic!() };
-        assert_eq!(font.font_id, Some(-123));
-        let Cmd::Fonts { chars, .. } = Cli::try_parse_from(["cli", "fonts", "--chars", "-123"]).unwrap().cmd else { panic!() };
-        assert_eq!(chars, Some(-123));
-        assert!(Cli::try_parse_from(["cli", "write", "A", "--font", "my.svg", "--font-id", "123"]).is_err());
-        assert!(Cli::try_parse_from(["cli", "write", "A"]).is_err());
-    }
-
-    #[test]
-    fn json_font_alias_keeps_the_original_character_set() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../penkaku-core/tests/fixtures/font_fixture.json");
-        let Cmd::Write { font, .. } = Cli::try_parse_from(["cli", "write", "A", "--font-json", path]).unwrap().cmd else { panic!() };
-        assert_eq!(font_chars(&font.load().unwrap()), ".A你好");
-    }
-
-    #[test]
-    fn local_svg_has_the_same_characters_by_id_and_by_path() {
-        let dir = std::env::temp_dir().join(format!("penkaku-cli-font-{}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
-        let path = dir.join("sample.svg");
-        let svg = r#"<svg><font><glyph unicode="汉" d="M0 1 L1 2"/><glyph unicode="A" d="M2 1 L1 3"/></font></svg>"#;
-        std::fs::write(&path, svg).unwrap();
-        let library = FontLibrary::new(dir.clone(), vec![]);
-        let id = library.scan()[0].key.local_id();
-        assert!(id < 0);
-        assert_eq!(font_chars(&read_font(&path).unwrap()), "A汉");
-        assert_eq!(font_chars(&load_local_font(&library, id).unwrap()), "A汉");
-        assert!(load_local_font(&library, 1).is_err());
-        std::fs::write(&path, r#"<svg><font><glyph unicode="AB" d="M0 1 L1 2"/></font></svg>"#).unwrap();
-        assert!(read_font(&path).is_err());
-        assert!(load_local_font(&library, library.scan()[0].key.local_id()).is_err());
-        std::fs::remove_file(path).unwrap();
-        std::fs::remove_dir(dir).unwrap();
-    }
-
-    #[test]
-    fn write_travels_to_the_remembered_origin_unless_zeroing_here() {
-        let body = "G1G90 Z0 F8000\nG0 X10.000 Y50.000\n".to_string();
-        assert_eq!(job_gcode(body.clone(), false), "G1G90 Z0 F8000\nG90G0 X0Y0\nG0 X10.000 Y50.000\n");
-        assert_eq!(job_gcode(body, true), "G92 X0 Y0\nG1G90 Z0 F8000\nG0 X10.000 Y50.000\n");
-    }
-
-    #[test]
-    fn compare_sheet_stacks_one_band_per_font() {
-        let font = penkaku_core::font::Font::from_json(include_bytes!("../../penkaku-core/tests/fixtures/font_fixture.json")).unwrap();
-        let settings = penkaku_core::config::Settings::default();
-        let (one, _) = compare_sheet("你好", std::slice::from_ref(&font), &settings);
-        let (doc, cut) = compare_sheet("你好", &[font.clone(), font.clone(), font], &settings);
-        let (n, page) = (one.pages[0].strokes.len(), &doc.pages[0]);
-        assert_eq!((doc.pages.len(), page.strokes.len(), page.stroke_chars.len(), page.guides.len(), cut), (1, 3 * n, 3 * n, 2, vec![false; 3]));
-        // Each copy sits one band lower than the one before.
-        let band = settings.page.writable().1 / 3.0;
-        let dy = page.strokes[0][0].1 - page.strokes[n][0].1;
-        assert!((dy - band).abs() < 1e-3, "{dy} vs {band}");
-    }
-
-    #[test]
-    fn json_report_lists_missing_chars_and_overflow() {
-        let font = penkaku_core::font::Font::from_json(include_bytes!("../../penkaku-core/tests/fixtures/font_fixture.json")).unwrap();
-        let p = layout::PageParams { page: Some(layout::PageBox { width: 3.0, height: 100.0 }), ..Default::default() };
-        let doc = layout::layout("你\u{2603}", &font, &p);
-        let r = report(&doc, "你\u{2603}", Some(std::path::Path::new("a.pdf")));
-        assert_eq!(r["pages"], 1);
-        assert_eq!(r["missing_chars"], serde_json::json!(["\u{2603}"]));
-        assert_eq!(r["overflow_lines"][0]["text"], "你\u{2603}");
-        assert_eq!(r["out_path"], "a.pdf");
-        let r = report(&layout::layout("你", &font, &layout::PageParams::default()), "你", None);
-        assert_eq!((r["overflow_lines"].as_array().unwrap().len(), &r["out_path"]), (0, &serde_json::Value::Null));
-    }
-
-    #[test]
-    fn capture_diff_ignores_offsets_but_not_shape() {
-        let a = vec![vec![(0.0, 0.0), (1.0, 0.0)], vec![(5.0, 5.0), (5.0, 6.0)]];
-        let shifted = vec![vec![(2.0, 1.0), (3.0, 1.0)], vec![(9.0, 9.0), (9.0, 10.0)]];
-        let d = capture_diff(&a, &shifted);
-        assert_eq!((d.point_mismatches, d.max_dev), (0, 0.0));
-        let bent = vec![vec![(0.0, 0.0), (1.0, 0.5)], vec![(5.0, 5.0)]];
-        let d = capture_diff(&a, &bent);
-        assert_eq!(d.point_mismatches, 1);
-        assert!((d.max_dev - 0.5).abs() < 1e-6);
-    }
 }
 
 #[derive(clap::Args)]
@@ -673,7 +587,7 @@ fn main() -> penkaku_core::Result<()> {
             }
         }
         Cmd::Write {
-            text, font, out, scale, font_size, style, seed, no_jitter, deform, origin_x, origin_y, zero, port, ip, json, dry_run, marks,
+            text, font, out, scale, font_size, style, seed, no_jitter, deform, origin_x, origin_y, zero, port, ip, json, dry_run, marks, depth_calibration,
         } => {
             if json && !dry_run && out.is_none() && port.is_none() && ip.is_none() {
                 return Err(penkaku_core::Error::Config("--json needs --out, --dry-run or a device: the G-code would share stdout".into()));
@@ -701,7 +615,15 @@ fn main() -> penkaku_core::Result<()> {
                 }
                 return Ok(());
             }
-            let gcode = job_gcode(gcode::emit_document(&doc, &penkaku_core::profile::DeviceProfile::default()), zero);
+            let mut profile = penkaku_core::profile::DeviceProfile::default();
+            if let Some(path) = &depth_calibration {
+                let cal = penkaku_core::depth::DepthCalibration::load(path)?;
+                if !cal.applies_to(profile.device_type, profile.axis_map) {
+                    return Err(penkaku_core::Error::Config(format!("{} 与当前设备类型或轴映射不匹配", path.display())));
+                }
+                profile.depth_calibration = Some(Box::new(cal));
+            }
+            let gcode = job_gcode(gcode::emit_document(&doc, &profile), zero);
             match &out {
                 Some(path) => std::fs::write(path, &gcode)?,
                 None if port.is_none() && ip.is_none() => print!("{gcode}"),
@@ -718,4 +640,93 @@ fn main() -> penkaku_core::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_font_options_accept_signed_ids_and_a_single_source() {
+        let Cmd::Write { font, .. } = Cli::try_parse_from(["cli", "write", "A", "--font-id", "-123"]).unwrap().cmd else { panic!() };
+        assert_eq!(font.font_id, Some(-123));
+        let Cmd::Fonts { chars, .. } = Cli::try_parse_from(["cli", "fonts", "--chars", "-123"]).unwrap().cmd else { panic!() };
+        assert_eq!(chars, Some(-123));
+        assert!(Cli::try_parse_from(["cli", "write", "A", "--font", "my.svg", "--font-id", "123"]).is_err());
+        assert!(Cli::try_parse_from(["cli", "write", "A"]).is_err());
+    }
+
+    #[test]
+    fn json_font_alias_keeps_the_original_character_set() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../penkaku-core/tests/fixtures/font_fixture.json");
+        let Cmd::Write { font, .. } = Cli::try_parse_from(["cli", "write", "A", "--font-json", path]).unwrap().cmd else { panic!() };
+        assert_eq!(font_chars(&font.load().unwrap()), ".A你好");
+    }
+
+    #[test]
+    fn local_svg_has_the_same_characters_by_id_and_by_path() {
+        let dir = std::env::temp_dir().join(format!("penkaku-cli-font-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("sample.svg");
+        let svg = r#"<svg><font><glyph unicode="汉" d="M0 1 L1 2"/><glyph unicode="A" d="M2 1 L1 3"/></font></svg>"#;
+        std::fs::write(&path, svg).unwrap();
+        let library = FontLibrary::new(dir.clone(), vec![]);
+        let id = library.scan()[0].key.local_id();
+        assert!(id < 0);
+        assert_eq!(font_chars(&read_font(&path).unwrap()), "A汉");
+        assert_eq!(font_chars(&load_local_font(&library, id).unwrap()), "A汉");
+        assert!(load_local_font(&library, 1).is_err());
+        std::fs::write(&path, r#"<svg><font><glyph unicode="AB" d="M0 1 L1 2"/></font></svg>"#).unwrap();
+        assert!(read_font(&path).is_err());
+        assert!(load_local_font(&library, library.scan()[0].key.local_id()).is_err());
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn write_travels_to_the_remembered_origin_unless_zeroing_here() {
+        let body = "G1G90 Z0 F8000\nG0 X10.000 Y50.000\n".to_string();
+        assert_eq!(job_gcode(body.clone(), false), "G1G90 Z0 F8000\nG90G0 X0Y0\nG0 X10.000 Y50.000\n");
+        assert_eq!(job_gcode(body, true), "G92 X0 Y0\nG1G90 Z0 F8000\nG0 X10.000 Y50.000\n");
+    }
+
+    #[test]
+    fn compare_sheet_stacks_one_band_per_font() {
+        let font = penkaku_core::font::Font::from_json(include_bytes!("../../penkaku-core/tests/fixtures/font_fixture.json")).unwrap();
+        let settings = penkaku_core::config::Settings::default();
+        let (one, _) = compare_sheet("你好", std::slice::from_ref(&font), &settings);
+        let (doc, cut) = compare_sheet("你好", &[font.clone(), font.clone(), font], &settings);
+        let (n, page) = (one.pages[0].strokes.len(), &doc.pages[0]);
+        assert_eq!((doc.pages.len(), page.strokes.len(), page.stroke_chars.len(), page.guides.len(), cut), (1, 3 * n, 3 * n, 2, vec![false; 3]));
+        // Each copy sits one band lower than the one before.
+        let band = settings.page.writable().1 / 3.0;
+        let dy = page.strokes[0][0].1 - page.strokes[n][0].1;
+        assert!((dy - band).abs() < 1e-3, "{dy} vs {band}");
+    }
+
+    #[test]
+    fn json_report_lists_missing_chars_and_overflow() {
+        let font = penkaku_core::font::Font::from_json(include_bytes!("../../penkaku-core/tests/fixtures/font_fixture.json")).unwrap();
+        let p = layout::PageParams { page: Some(layout::PageBox { width: 3.0, height: 100.0 }), ..Default::default() };
+        let doc = layout::layout("你\u{2603}", &font, &p);
+        let r = report(&doc, "你\u{2603}", Some(std::path::Path::new("a.pdf")));
+        assert_eq!(r["pages"], 1);
+        assert_eq!(r["missing_chars"], serde_json::json!(["\u{2603}"]));
+        assert_eq!(r["overflow_lines"][0]["text"], "你\u{2603}");
+        assert_eq!(r["out_path"], "a.pdf");
+        let r = report(&layout::layout("你", &font, &layout::PageParams::default()), "你", None);
+        assert_eq!((r["overflow_lines"].as_array().unwrap().len(), &r["out_path"]), (0, &serde_json::Value::Null));
+    }
+
+    #[test]
+    fn capture_diff_ignores_offsets_but_not_shape() {
+        let a = vec![vec![(0.0, 0.0), (1.0, 0.0)], vec![(5.0, 5.0), (5.0, 6.0)]];
+        let shifted = vec![vec![(2.0, 1.0), (3.0, 1.0)], vec![(9.0, 9.0), (9.0, 10.0)]];
+        let d = capture_diff(&a, &shifted);
+        assert_eq!((d.point_mismatches, d.max_dev), (0, 0.0));
+        let bent = vec![vec![(0.0, 0.0), (1.0, 0.5)], vec![(5.0, 5.0)]];
+        let d = capture_diff(&a, &bent);
+        assert_eq!(d.point_mismatches, 1);
+        assert!((d.max_dev - 0.5).abs() < 1e-6);
+    }
 }

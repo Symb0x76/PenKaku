@@ -136,7 +136,10 @@ impl StyleDialog {
             }
         }
         // The ribbon (手写 tab, 英文/数字 比例, 推荐参数 …) edits the same settings: follow them.
-        subs.push(cx.observe_global_in::<AppState>(window, |this, window, cx| this.refresh(window, cx)));
+        subs.push(cx.observe_global_in::<AppState>(window, |this, window, cx| {
+            this.refresh(window, cx);
+            cx.notify();
+        }));
         Self { tab: 0, inputs, singles, script_inputs, en_spacing, _subs: subs }
     }
 
@@ -298,15 +301,15 @@ impl StyleDialog {
                         d.title("使用推荐参数").w(px(360.)).child("确认将字符变形参数设置为推荐参数吗？").footer(
                             h_flex().gap_2().justify_end().child(Button::new("rec-cancel").label("取消").on_click(|_: &ClickEvent, w, cx| w.close_dialog(cx))).child(
                                 Button::new("rec-ok").primary().label("确定").on_click(|_: &ClickEvent, w, cx| {
-                                    let st = cx.global_mut::<AppState>();
-                                    let d = &mut st.settings.style.deformation;
-                                    // ChiXie3's shipped values; the on/off switches stay as they are.
-                                    *d = Deformation { enabled: d.enabled, base: d.base, shape: d.shape, ..Deformation::recommended() };
-                                    st.save_settings();
+                                    apply_recommended(cx);
                                     w.close_dialog(cx);
                                 }),
                             ),
                         )
+                        .on_ok(|_, _, cx| {
+                            apply_recommended(cx);
+                            true
+                        })
                     });
                 })),
             )
@@ -427,6 +430,14 @@ fn degree_rows(d: &Deformation, which: Option<usize>) -> Div {
 fn fmt_num(v: f32) -> String {
     let s = format!("{v:.2}");
     s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// Reset the character deformation to ChiXie3's shipped values; the on/off switches stay.
+fn apply_recommended(cx: &mut App) {
+    let st = cx.global_mut::<AppState>();
+    let d = &mut st.settings.style.deformation;
+    *d = Deformation { enabled: d.enabled, base: d.base, shape: d.shape, ..Deformation::recommended() };
+    st.save_settings();
 }
 
 impl Render for StyleDialog {

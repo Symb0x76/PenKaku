@@ -8,6 +8,7 @@ mod formatting;
 pub(crate) mod menu;
 mod print;
 mod resume;
+mod rewrite;
 mod ribbon_tabs;
 mod sd;
 pub(crate) mod templates_ctl;
@@ -22,6 +23,7 @@ use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use penkaku_core::config::ThemePreference;
 use penkaku_device::device::{DeviceHandle, Event as DevEvent};
 use penkaku_doc::EditDoc;
 
@@ -57,6 +59,7 @@ pub struct PenKakuApp {
     ribbon_collapsed: bool,
     font_size: Entity<InputState>,
     line_height: Entity<InputState>,
+    char_spacing: Entity<InputState>,
     font_select: Entity<SelectState<Vec<FontItem>>>,
     /// What the font / size boxes last showed (selection?, font, size): see `sync_format_boxes`.
     format_shown: Option<(bool, Option<Option<String>>, Option<f32>)>,
@@ -70,6 +73,8 @@ pub struct PenKakuApp {
     backstage_focus: FocusHandle,
     /// Where 保存 writes; `None` until 另存为, or 打开 of one of our documents (`.chx` saves as `.docx`).
     file: Option<PathBuf>,
+    /// Name shown in the title bar (opened or saved file, without `.docx`); `None` = 文档1.
+    doc_name: Option<String>,
     zoom_slider: Entity<SliderState>,
     /// Last title pushed to the OS window (taskbar).
     win_title: String,
@@ -109,13 +114,34 @@ impl PenKakuApp {
         cx: &mut Context<Self>,
     ) -> Self {
         let fonts = cx.new(|cx| FontsView::new(window, cx));
-        let initial = file_ops::open_draft(&cx.global::<AppState>().settings_path).map(|l| l.doc).unwrap_or_else(|_| EditDoc::from_text("你好，PenKaku！\n春眠不觉晓，处处闻啼鸟。"));
+        let (initial, restored_name, restored_file) = match file_ops::open_draft(&cx.global::<AppState>().settings_path) {
+            Ok(l) => {
+                let st = cx.global::<AppState>();
+                (l.doc, st.settings.ui.last_doc_name.clone(), st.settings.ui.last_doc_path.clone())
+            }
+            Err(_) => (EditDoc::from_text("你好，PenKaku！\n春眠不觉晓，处处闻啼鸟。"), None, None),
+        };
+        // A document whose every visible char carries the same explicit font adopts it as the
+        // document default (main font) on load, so the font picker no longer shows a different
+        // default before/after selecting text.
+        if let Some(name) = crate::doc_view::uniform_explicit_font(&initial)
+            && let Some(id) = cx.global::<AppState>().fonts.id_of(&name)
+        {
+            let key = penkaku_core::font::library::FontKey::from_local_id(id);
+            let st = cx.global_mut::<AppState>();
+            if st.settings.fonts.roles.main.as_ref() != Some(&key) {
+                st.settings.fonts.roles.main = Some(key.clone());
+                st.settings.page.font_id = key.cloud_id();
+                st.save_settings();
+            }
+        }
         let doc = cx.new(|cx| DocView::new(initial, window, cx));
         let find_bar = cx.new(|cx| crate::find_bar::FindBar::new(doc.clone(), window, cx));
         let nav = cx.new(|cx| crate::nav_pane::NavPane::new(doc.clone(), window, cx));
         let page = cx.global::<AppState>().settings.page.clone();
         let font_size = cx.new(|cx| InputState::new(window, cx).step(5.0).min(5.0).max(1000.0).default_value(fmt_num(page.font_size)));
         let line_height = cx.new(|cx| InputState::new(window, cx).step(0.25).min(1.0).max(200.0).default_value(fmt_num(page.line_height)));
+        let char_spacing = cx.new(|cx| InputState::new(window, cx).step(0.1).min(0.0).max(20.0).default_value(fmt_num(page.char_spacing)));
         let font_select = cx.new(|cx| SelectState::new(Vec::<FontItem>::new(), None, window, cx));
         let templates = cx.new(|cx| TemplatesView::new(window, cx));
         let style_dialog = cx.new(|cx| StyleDialog::new(window, cx));
@@ -127,6 +153,8 @@ impl PenKakuApp {
         let autosave = Self::autosave(cx);
         // List the library, load the fonts in use, and watch the folders.
         cx.defer_in(window, |this, window, cx| {
+            let pref = cx.global::<AppState>().settings.ui.theme;
+            ribbon::apply_theme(pref, Some(window), cx);
             this.apply_library(cx.global::<AppState>().fonts.clone(), window, cx);
             this.watch_library(window, cx);
             this.watch_templates(window, cx);
@@ -142,6 +170,7 @@ impl PenKakuApp {
             ribbon_collapsed: false,
             font_size,
             line_height,
+            char_spacing,
             font_select,
             format_shown: None,
             library_scan: Task::ready(()),
@@ -150,7 +179,8 @@ impl PenKakuApp {
             library_write: Task::ready(()),
             style_dialog,
             backstage_focus: cx.focus_handle(),
-            file: None,
+            file: restored_file,
+            doc_name: restored_name,
             zoom_slider,
             win_title: String::new(),
             resume: Default::default(),
@@ -188,6 +218,9 @@ impl PenKakuApp {
                 }
             }),
             cx.observe(&self.device, |_, _, cx| cx.notify()),
+            cx.subscribe_in(&self.doc, window, |this, _doc, ev: &doc_view::DocViewEvent, window, cx| match ev {
+                doc_view::DocViewEvent::DefaultFont(id) => this.set_role(*id, fonts_ctl::Role::Main, window, cx),
+            }),
             cx.subscribe_in(&self.gallery.search, window, |_this, _s, ev: &InputEvent, _w, cx| {
                 if matches!(ev, InputEvent::Change) {
                     cx.notify();
@@ -209,6 +242,13 @@ impl PenKakuApp {
                 TemplateEvent::Apply(name) => {
                     this.apply_template(Some(name.clone()), cx);
                     this.close_backstage(window, cx);
+                }
+            }),
+            cx.observe_window_appearance(window, |_this, window, cx| {
+                let pref = cx.global::<AppState>().settings.ui.theme;
+                if pref == ThemePreference::System {
+                    ribbon::apply_theme(pref, Some(window), cx);
+                    cx.notify();
                 }
             }),
         ]);
@@ -258,6 +298,13 @@ impl PenKakuApp {
         let st = cx.global_mut::<AppState>();
         f(st);
         st.save_settings();
+    }
+
+    /// 界面外观: save the choice and apply it at once (跟随系统 resolves the OS appearance).
+    pub(crate) fn set_theme_pref(&mut self, pref: ThemePreference, window: &mut Window, cx: &mut Context<Self>) {
+        self.edit_settings(cx, |st| st.settings.ui.theme = pref);
+        crate::ribbon::apply_theme(pref, Some(window), cx);
+        cx.notify();
     }
 
     /// Use template `name` for the page (`None`: blank page, current paper kept).

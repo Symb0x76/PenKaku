@@ -83,6 +83,9 @@ pub struct DeviceSettings {
     pub custom_commands: Vec<CustomCommand>,
     /// Console input history, newest first, at most `CONSOLE_HISTORY_MAX` entries.
     pub console_history: Vec<String>,
+    /// 落笔校准 options kept across openings / restarts so the picked depth stays highlighted
+    /// at its original position; empty = generate a ladder around the current pen-down Z.
+    pub calibration_levels: Vec<f32>,
 }
 
 /// One 自定义命令 button: `lines` holds G-code / `$` lines, one command per line.
@@ -101,6 +104,9 @@ pub struct PageSettings {
     pub font_size: f32,
     /// Baseline-to-baseline distance, mm (≈10.25 measured in ChiXie3's default template).
     pub line_height: f32,
+    /// Extra spacing after every character, mm (0 = the font's own advance). Applied on top of
+    /// the random 字距 when 随机排布 is on; grid cells and table cells keep their own pitch.
+    pub char_spacing: f32,
     /// Paper size in mm (portrait width × height).
     pub paper: (f32, f32),
     /// Margins in mm: left, top, right, bottom.
@@ -121,9 +127,24 @@ pub struct PageSettings {
     pub multicolour: bool,
 }
 
+/// 界面外观: follow the OS (跟随系统), always light, or always dark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiSettings {
+    /// 界面外观: 跟随系统 / 浅色 / 深色.
+    pub theme: ThemePreference,
+    /// Old light/dark boolean from settings files without `theme`. Read by `Settings::load`
+    /// for migration and never written again.
+    #[serde(default, skip_serializing)]
     pub dark: bool,
     pub locale: String,
     /// Draw template ruling (rows / grid) in the editor.
@@ -134,9 +155,15 @@ pub struct UiSettings {
     pub line_numbers: bool,
     /// 页码 under each page (preview only).
     pub page_numbers: bool,
+    /// 页码水印 in the centre of each page (view only).
+    pub page_watermark: bool,
     /// 导出 PDF / 打印: 打印文字 (the handwriting) and 打印背景图 (the template's ruling).
     pub print_text: bool,
     pub print_background: bool,
+    /// Last opened/saved document name for the title bar, restored with the autosaved draft.
+    pub last_doc_name: Option<String>,
+    /// Our own `.docx` to save back into after a restart (`None` for foreign files).
+    pub last_doc_path: Option<PathBuf>,
 }
 
 impl Default for DeviceSettings {
@@ -149,6 +176,7 @@ impl Default for DeviceSettings {
             auto_connect: true,
             custom_commands: Vec::new(),
             console_history: Vec::new(),
+            calibration_levels: Vec::new(),
         }
     }
 }
@@ -156,13 +184,13 @@ impl Default for DeviceSettings {
 impl Default for PageSettings {
     fn default() -> Self {
         // A4 with 21 mm side margins matches the ≈168 mm writable width seen in captures.
-        Self { font_id: None, font_size: 100.0, line_height: 10.25, paper: (210.0, 297.0), margins: (21.0, 20.0, 21.0, 20.0), template: None, kinsoku: true, grid_pair_letters: false, grid_keep_words: false, origin: Default::default(), rotation: Default::default(), multicolour: false }
+        Self { font_id: None, font_size: 100.0, line_height: 10.25, char_spacing: 0.0, paper: (210.0, 297.0), margins: (21.0, 20.0, 21.0, 20.0), template: None, kinsoku: true, grid_pair_letters: false, grid_keep_words: false, origin: Default::default(), rotation: Default::default(), multicolour: false }
     }
 }
 
 impl Default for UiSettings {
     fn default() -> Self {
-        Self { dark: false, locale: "zh-CN".into(), show_guides: true, double_page: false, line_numbers: false, page_numbers: false, print_text: true, print_background: true }
+        Self { theme: ThemePreference::System, dark: false, locale: "zh-CN".into(), show_guides: true, double_page: false, line_numbers: false, page_numbers: false, page_watermark: false, print_text: true, print_background: true, last_doc_name: None, last_doc_path: None }
     }
 }
 
@@ -189,6 +217,7 @@ impl Settings {
         crate::layout::PageParams {
             mm_per_unit: crate::calibration::mm_per_unit_for_font_size(self.page.font_size),
             line_height: self.page.line_height,
+            char_spacing: self.page.char_spacing,
             origin: (0.0, 0.0),
             page: Some(crate::layout::PageBox { width, height }),
             style: self.style.handwriting.clone(),
@@ -216,7 +245,33 @@ impl Settings {
     /// take defaults, so old files keep working as fields are added.
     pub fn load(path: &Path) -> Result<Self> {
         match std::fs::read_to_string(path) {
-            Ok(text) => toml::from_str(&text).map_err(|e| Error::Config(format!("{}: {e}", path.display()))),
+            Ok(text) => {
+                let mut s: Self = toml::from_str(&text).map_err(|e| Error::Config(format!("{}: {e}", path.display())))?;
+                // Files from before `ui.theme`: a saved `dark = true` stays dark; the old
+                // default `dark = false` becomes 跟随系统.
+                let raw: toml::Value = toml::from_str(&text).map_err(|e| Error::Config(format!("{}: {e}", path.display())))?;
+                let has_theme = raw.get("ui").and_then(|u| u.get("theme")).is_some();
+                if !has_theme && s.ui.dark {
+                    s.ui.theme = ThemePreference::Dark;
+                }
+                s.ui.dark = false;
+                // 落笔深度校准文件: resolve against the settings directory and load the grid.
+                if let Some(file) = s.device.profile.depth_calibration_file.clone() {
+                    let p = if file.is_absolute() {
+                        file
+                    } else {
+                        path.parent().unwrap_or_else(|| Path::new(".")).join(file)
+                    };
+                    match crate::depth::DepthCalibration::load(&p) {
+                        Ok(cal) if cal.applies_to(s.device.profile.device_type, s.device.profile.axis_map) => {
+                            s.device.profile.depth_calibration = Some(Box::new(cal));
+                        }
+                        Ok(_) => log::warn!("depth calibration {}: device type / axis map mismatch; ignored", p.display()),
+                        Err(e) => log::warn!("depth calibration {}: {e}", p.display()),
+                    }
+                }
+                Ok(s)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e.into()),
         }
@@ -508,5 +563,70 @@ main = "cloud:42"
         let s: Settings = toml::from_str("[page]\nfont_size = 80.0\n").unwrap();
         assert_eq!(s.page.font_size, 80.0);
         assert_eq!(s.page.line_height, 10.25);
+    }
+
+    #[test]
+    fn legacy_dark_mode_migrates_to_theme_preference() {
+        let dir = std::env::temp_dir().join(format!("penkaku-cfg-theme-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        std::fs::write(&path, "[ui]\ndark = true\n").unwrap();
+        let dark = Settings::load(&path).unwrap();
+        assert_eq!(dark.ui.theme, ThemePreference::Dark);
+        assert!(!dark.ui.dark);
+        std::fs::write(&path, "[ui]\ndark = false\n").unwrap();
+        let system = Settings::load(&path).unwrap();
+        assert_eq!(system.ui.theme, ThemePreference::System);
+        // New files store only `theme` and round-trip it.
+        let mut s = Settings::default();
+        s.ui.theme = ThemePreference::Light;
+        let text = toml::to_string_pretty(&s).unwrap();
+        assert!(!text.lines().any(|l| l.trim_start().starts_with("dark =")), "{text}");
+        let back: Settings = toml::from_str(&text).unwrap();
+        assert_eq!(back.ui.theme, ThemePreference::Light);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn depth_calibration_file_loads_with_settings_and_missing_file_is_tolerated() {
+        let dir = std::env::temp_dir().join(format!("penkaku-cfg-depth-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings_path = dir.join("settings.toml");
+        let mut pts = Vec::new();
+        for &y in &[-100.0f32, -50.0, 0.0] {
+            for &x in &[0.0f32, 50.0, 100.0] {
+                pts.push((x, y, if x == 0.0 && y == 0.0 { 0.2 } else { 0.0 }));
+            }
+        }
+        let (cal, _) = crate::depth::DepthCalibration::from_probe("测试机", crate::profile::AxisMap::default(), &pts).unwrap();
+        let file = crate::depth::DEPTH_CALIBRATION_FILE;
+        cal.save(&dir.join(file)).unwrap();
+        let mut s = Settings::default();
+        s.device.profile.depth_calibration_file = Some(file.into());
+        s.save(&settings_path).unwrap();
+        let loaded = Settings::load(&settings_path).unwrap();
+        assert!(loaded.device.profile.depth_calibration.is_some());
+        // The runtime grid is not duplicated into settings.toml.
+        let raw = std::fs::read_to_string(&settings_path).unwrap();
+        assert!(!raw.contains("depths"), "{raw}");
+        // Deleting the file leaves the path but disables calibration without failing to load.
+        std::fs::remove_file(dir.join(file)).unwrap();
+        let missing = Settings::load(&settings_path).unwrap();
+        assert!(missing.device.profile.depth_calibration_file.is_some());
+        assert!(missing.device.profile.depth_calibration.is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn char_spacing_and_pen_down_calibration_persist() {
+        let mut s = Settings::default();
+        s.page.char_spacing = 1.5;
+        s.device.profile.pen_down_z = 2.4;
+        s.device.calibration_levels = vec![1.4, 1.6, 1.8, 2.0, 2.2, 2.4, 2.6, 2.8, 3.0, 3.2, 3.4];
+        let back: Settings = toml::from_str(&toml::to_string_pretty(&s).unwrap()).unwrap();
+        assert_eq!(back.page.char_spacing, 1.5);
+        assert_eq!(back.page_params().char_spacing, 1.5);
+        assert_eq!(back.device.profile.pen_down_z, 2.4);
+        assert_eq!(back.device.calibration_levels, s.device.calibration_levels);
     }
 }

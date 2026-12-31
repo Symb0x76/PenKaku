@@ -34,6 +34,58 @@ fn boxes_and_lines_cover_every_char() {
 }
 
 #[test]
+fn ruled_row_keeps_styled_run_inside_the_row_when_page_default_is_larger() {
+    let g = Glyph { advance: 1.0, strokes: vec![vec![(0.0, 0.0), (0.0, 7.0)]] };
+    let font = font_with('你', g);
+    let p = PageParams {
+        mm_per_unit: 1.75,
+        page: Some(PageBox { width: 100.0, height: 217.8 }),
+        ruling: Ruling::Rows { rows: (22, 22), columns: 1, column_gap: 0.0, widths: vec![], band: None, upper: false, dashed: false, divider: false },
+        ..Default::default()
+    };
+    let chars = ['你'];
+    let ids = [0u64];
+    let styles = [Some(CharStyle { scale: 17.0 / 35.0, ..Default::default() })];
+    let flow = Flow { chars: &chars, ids: &ids, styles: &styles, ..Default::default() };
+    let doc = layout_flow(&flow, &font, &p);
+    let ys: Vec<f32> = doc.pages[0].strokes[0].iter().map(|p| p.1).collect();
+    let (top, bottom) = (ys[0].max(ys[1]), ys[0].min(ys[1]));
+    let row_bottom = -217.8 / 22.0;
+    // The glyph foot stays on the row's baseline, and the smaller styled glyph stays in its row.
+    assert!((bottom - (row_bottom + 0.2 * 7.0 * 1.75)).abs() < 1e-3, "{ys:?}");
+    assert!(top <= 0.0 && top > row_bottom, "{ys:?}");
+}
+
+#[test]
+fn joined_arrow_keeps_the_source_span() {
+    let g = |advance: f32, strokes: Vec<Vec<(f32, f32)>>| Glyph { advance, strokes };
+    let font = Font {
+        glyphs: HashMap::from([
+            ('-', g(4.0, vec![vec![(0.0, 4.0), (3.0, 4.0)]])),
+            ('<', g(2.0, vec![vec![(2.0, 2.0), (0.0, 3.0), (2.0, 4.0)]])),
+            ('>', g(2.0, vec![vec![(0.0, 2.0), (2.0, 3.0), (0.0, 4.0)]])),
+            ('X', g(5.0, vec![vec![(0.0, 0.0), (5.0, 7.0)]])),
+        ]),
+    };
+    let p = PageParams { space_width: 1.0, style: crate::handwriting::HandwritingStyle { enabled: false, ..Default::default() }, ..Default::default() };
+    let source = layout("<--------X", &font, &p);
+    let chars = ['⟵', 'X'];
+    let ids = [0u64, 1];
+    let tuning = [Some(Tuning { arrow: Some(ArrowSpan { left: true, right: false, shaft: 8, double: false }), ..Default::default() }), None];
+    let styles: [Option<CharStyle>; 2] = [None, None];
+    let flow = Flow { chars: &chars, ids: &ids, tuning: &tuning, styles: &styles, ..Default::default() };
+    let joined = layout_flow(&flow, &font, &p);
+    assert_eq!(joined.boxes.len(), 2);
+    assert!(joined.missing.is_empty(), "{:?}", joined.missing);
+    assert!((joined.boxes[1].x0 - source.boxes[9].x0).abs() < 1e-3, "X at {} vs {}", source.boxes[9].x0, joined.boxes[1].x0);
+    // The arrow's ink spans the source's head-to-last-dash width, not a fixed arrow glyph.
+    let (a0, a1) = joined.pages[0].strokes.iter().zip(&joined.pages[0].stroke_chars).filter(|(_, c)| **c == 0).fold((f32::MAX, f32::MIN), |(lo, hi), (s, _)| {
+        s.iter().fold((lo, hi), |(lo, hi), p| (lo.min(p.0), hi.max(p.0)))
+    });
+    assert!(a0 >= -1e-3 && (31.0 - 1e-3..=34.0 + 1e-3).contains(&a1), "arrow ink {a0}..{a1}");
+}
+
+#[test]
 fn caret_and_hit_test_round_trip() {
     let doc = layout("..\n.", &dot_font(), &PageParams::default());
     // Caret x for every index; index 2 is end of line 0 (before '\n').
@@ -106,6 +158,22 @@ fn editing_does_not_reshuffle_other_characters() {
             .collect()
     };
     assert_eq!(rel(&a, 0), rel(&b, 2));
+}
+
+#[test]
+fn char_spacing_adds_to_every_advance() {
+    let font = Font::from_json(FIXTURE).unwrap();
+    let plain = layout("你好", &font, &PageParams::default());
+    let spaced = layout("你好", &font, &PageParams { char_spacing: 1.5, ..Default::default() });
+    assert!((spaced.boxes[1].x0 - plain.boxes[1].x0 - 1.5).abs() < 1e-4);
+    let jit = |cs: f32| {
+        layout(
+            "你好",
+            &font,
+            &PageParams { char_spacing: cs, style: HandwritingStyle { enabled: true, seed: 3, ..Default::default() }, ..Default::default() },
+        )
+    };
+    assert!((jit(1.5).boxes[1].x0 - jit(0.0).boxes[1].x0 - 1.5).abs() < 1e-4);
 }
 
 #[test]

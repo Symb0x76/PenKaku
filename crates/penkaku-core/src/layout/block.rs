@@ -3,7 +3,7 @@
 //! are tagged to the [`OBJECT`] char except cell text, which keeps its own chars.
 
 use super::pen::Pen;
-use super::{Align, Block, CharBox, Document, EM_UNITS, Flow, LineInfo, PageBox, PageParams, Para, PictureSlot, Ruling, layout_pass, table_cells};
+use super::{Align, Block, CharBox, CharStyle, Document, EM_UNITS, Flow, FrameLine, LineInfo, PageBox, PageParams, Para, PictureSlot, Ruling, TableFrame, layout_pass, table_cells};
 use crate::diagram::{self, mermaid};
 use crate::font::fontset::Glyphs;
 use crate::handwriting::{SALT_FRAME, rng_for};
@@ -154,8 +154,7 @@ fn waver(p: &PageParams, pts: &[Pt], id: u64) -> Vec<Pt> {
 /// (∞ = no wrapping), lines `pitch` apart, no first-line indent, origin (0, 0). `r`: where the
 /// chars sit in the flow (for their formats); `None` for text of our own (flowchart labels).
 #[allow(clippy::too_many_arguments)]
-fn sub_layout(pen: &Pen, f: &Flow, font: &(impl Glyphs + ?Sized), chars: &[char], ids: &[u64], r: Option<std::ops::Range<usize>>, k: f32, width: f32, pitch: f32) -> Document {
-    let p = pen.p;
+fn sub_layout(p: &PageParams, f: &Flow, font: &(impl Glyphs + ?Sized), chars: &[char], ids: &[u64], r: Option<std::ops::Range<usize>>, styles: &[Option<CharStyle>], k: f32, width: f32, pitch: f32) -> Document {
     let sp = PageParams {
         ruling: Ruling::Free,
         page: width.is_finite().then_some(PageBox { width, height: f32::INFINITY }),
@@ -175,11 +174,11 @@ fn sub_layout(pen: &Pen, f: &Flow, font: &(impl Glyphs + ?Sized), chars: &[char]
             paras: &paras,
             joins: part(f.joins, r.clone()),
             tuning: part(f.tuning, r.clone()),
-            styles: part(f.styles, r),
+            styles,
             deform_cache: f.deform_cache,
             blocks: &pictures,
         },
-        None => Flow { chars, ids, paras: &paras, deform_cache: f.deform_cache, ..Flow::default() },
+        None => Flow { chars, ids, paras: &paras, styles, deform_cache: f.deform_cache, ..Flow::default() },
     };
     layout_pass(&flow, font, &sp, &[])
 }
@@ -316,11 +315,16 @@ fn frame(pen: &mut Pen, part: &Part, xs: &[f32], i: usize, id: u64, k: &mut u64)
     let mut lines: Vec<Vec<Pt>> = part.ys.iter().map(|&y| vec![(x0, oy - y), (x0 + w, oy - y)]).collect();
     lines.extend(xs.iter().map(|&x| vec![(x0 + x, oy - top), (x0 + x, oy - bottom)]));
     let page = if part.page == pen.page_ix { &mut pen.page } else { &mut pen.doc.pages[part.page] };
+    let mut frame_lines = Vec::with_capacity(lines.len());
     for l in lines {
         *k += 1;
+        let stroke = page.strokes.len();
+        let (a, b) = (l[0], *l.last().unwrap_or(&l[0]));
         page.strokes.push(waver(p, &l, sub_id(id, *k)));
         page.stroke_chars.push(i);
+        frame_lines.push(FrameLine { stroke, a, b });
     }
+    pen.doc.table_frames.push(TableFrame { page: part.page, anchor: i, lines: frame_lines });
 }
 
 /// `framed`: draw the borders (框线); without them only the cells' text is written, in place.
@@ -328,7 +332,21 @@ fn lay_table(pen: &mut Pen, f: &Flow, font: &(impl Glyphs + ?Sized), i: usize, e
     let p = pen.p;
     let (ox, oy) = p.origin;
     let pitch = pitch(pen);
-    let em = EM_UNITS * p.mm_per_unit;
+    let cells = table_cells(f.chars, i, end);
+    // A table's text can carry its own (smaller) run sizes than the page's default 字号. Lay
+    // the cells out against the largest size they actually use, so padding, wrapping and the
+    // baseline come from the text that is there rather than from an invisible default em.
+    let mut max_factor = 0.0f32;
+    let mut any_char = false;
+    for r in &cells {
+        for k in r.clone() {
+            let factor = f.styles.get(k).copied().flatten().map_or(1.0, |s| s.factor());
+            max_factor = max_factor.max(factor);
+            any_char = true;
+        }
+    }
+    let tscale = if any_char { max_factor.clamp(0.01, 1.0) } else { 1.0 };
+    let em = EM_UNITS * p.mm_per_unit * tscale;
     let pad = em * 0.3;
     let ncols = cols.len().max(1);
     let mut widths: Vec<f32> = if cols.is_empty() { vec![40.0] } else { cols.iter().map(|w| w.max(2.0 * pad + 1.0)).collect() };
@@ -351,13 +369,26 @@ fn lay_table(pen: &mut Pen, f: &Flow, font: &(impl Glyphs + ?Sized), i: usize, e
         _ => 0.0,
     };
 
-    let cells = table_cells(f.chars, i, end);
     let id = f.ids[i];
-    // Each cell alone, wrapped to its column.
+    // Each cell alone, wrapped to its column, with its format scales rebased onto the table's
+    // actual text size (plain chars become an explicit scale).
+    let rebase = |st: Option<CharStyle>| -> Option<CharStyle> {
+        if (tscale - 1.0).abs() < f32::EPSILON {
+            st
+        } else {
+            match st {
+                Some(s) => Some(CharStyle { scale: s.scale / tscale, ..s }),
+                None => Some(CharStyle { scale: 1.0 / tscale, ..Default::default() }),
+            }
+        }
+    };
     let subs: Vec<Document> = cells
         .iter()
         .enumerate()
-        .map(|(c, r)| sub_layout(pen, f, font, &f.chars[r.clone()], &f.ids[r.clone()], Some(r.clone()), 1.0, widths[c % ncols] - 2.0 * pad, pitch))
+        .map(|(c, r)| {
+            let styles: Vec<Option<CharStyle>> = (r.start..r.end).map(|k| rebase(f.styles.get(k).copied().flatten())).collect();
+            sub_layout(p, f, font, &f.chars[r.clone()], &f.ids[r.clone()], Some(r.clone()), &styles, tscale, widths[c % ncols] - 2.0 * pad, pitch)
+        })
         .collect();
 
     let voff = (pitch - em) / 2.0;
@@ -492,7 +523,7 @@ fn lay_diagram(pen: &mut Pen, f: &Flow, font: &(impl Glyphs + ?Sized), i: usize,
     let texts: Vec<&str> = g.nodes.iter().map(|n| n.label.as_str()).chain(g.edges.iter().filter_map(|e| e.label.as_deref())).collect();
     let lay_label = |pen: &Pen, text: &str, k: usize, scale: f32| {
         let chars: Vec<char> = text.chars().collect();
-        sub_layout(pen, f, font, &chars, &label_ids(chars.len(), k), None, scale, f32::INFINITY, lh * scale)
+        sub_layout(pen.p, f, font, &chars, &label_ids(chars.len(), k), None, &[], scale, f32::INFINITY, lh * scale)
     };
     let size_of = |d: &Document, scale: f32| {
         let (x0, x1) = d.boxes.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), bx| (a.min(bx.x0), b.max(bx.x1)));
@@ -577,7 +608,7 @@ fn lay_picture(pen: &mut Pen, f: &Flow, font: &(impl Glyphs + ?Sized), i: usize,
     let chars: Vec<char> = format!("图{number}").chars().collect();
     let id = f.ids[i];
     let ids: Vec<u64> = (0..chars.len()).map(|j| sub_id(id, j as u64 + 1)).collect();
-    let label = sub_layout(pen, f, font, &chars, &ids, None, LABEL_SCALE, f32::INFINITY, em * 1.3 * LABEL_SCALE);
+    let label = sub_layout(pen.p, f, font, &chars, &ids, None, &[], LABEL_SCALE, f32::INFINITY, em * 1.3 * LABEL_SCALE);
     let inset = em * LABEL_INSET_EM;
     graft(pen, label, i, x0 + inset, oy - (top + inset), 0.0, Some(i));
     pen.doc.pictures.push(PictureSlot { number, char_ix: i, page: pen.page_ix, x: x0, top: oy - top, w, h });
@@ -587,4 +618,234 @@ fn lay_picture(pen: &mut Pen, f: &Flow, font: &(impl Glyphs + ?Sized), i: usize,
     pen.cx = xoff + w;
     pen.doc.boxes.push(CharBox { page: pen.page_ix, line: pen.doc.lines.len(), x0, x1: x0 + w });
     pen.align = Align::Left;
+}
+
+/// One 表格挤行 outcome for an inline-table cell.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TableCellFix {
+    /// Shrink the cell's chars in `range` by `factor` to fit the whole cell on one line.
+    Shrink { range: std::ops::Range<usize>, factor: f32 },
+    /// Insert a line break after the char at `at` (document index) to balance two lines.
+    Balance { at: usize },
+}
+
+/// Balanced split `k` (chars in the left line) of unwrapped `flat` boxes so both sides fit `limit`,
+/// minimizing their width difference. Returns `(k, width difference)`.
+fn balanced_split(flat: &Document, len: usize, limit: f32) -> Option<(usize, f32)> {
+    if flat.boxes.len() != len || len < 2 {
+        return None;
+    }
+    let x0 = flat.boxes[0].x0;
+    let x_end = flat.boxes[len - 1].x1;
+    let split = |k: usize| (flat.boxes[k - 1].x1 - x0, x_end - flat.boxes[k].x0);
+    let mut best: Option<(usize, f32)> = None;
+    for k in 1..len {
+        let (a, b) = split(k);
+        if a <= limit && b <= limit {
+            let cost = (a - b).abs();
+            if best.is_none_or(|(_, c)| cost + 1e-4 < c) {
+                best = Some((k, cost));
+            }
+        }
+    }
+    best
+}
+
+/// 表格挤行/均衡 (inline tables only): a cell whose two-line wrap leaves 1–2 visible chars on
+/// the new line can be shrunk to one line. That is done only when every wrapped cell in its row
+/// can be compressed (and selected), so the row actually becomes one line. Otherwise the cell is
+/// left at its size and, if its 2-line wrap is lopsided, a newline is inserted at the balanced
+/// position (ABC\\nD → AB\\nCD). A cell wrapped into 3+ lines only because an ASCII run moved
+/// down (leaving a short orphan line) gets a balanced two-line break at its original size when
+/// the whole cell fits two lines. Manual newlines are left alone.
+pub fn adjust_table_cells(f: &Flow, font: &(impl Glyphs + ?Sized), p: &PageParams, within: std::ops::Range<usize>) -> Vec<TableCellFix> {
+    const MIN_SCALE: f32 = 0.5;
+    enum State {
+        Fine,
+        Candidate { range: std::ops::Range<usize>, factor: f32, balance: Option<usize> },
+        /// 3+ natural lines from ASCII word-wrap, balanced into two lines without shrinking.
+        BalanceOnly { range: std::ops::Range<usize>, at: usize },
+        Blocked,
+    }
+    let Some(page) = p.page else { return Vec::new() };
+    let line_w = match &p.ruling {
+        Ruling::Free => page.width,
+        Ruling::Rows { columns, column_gap, widths, .. } => {
+            super::pen::column_spans(page.width, *columns, *column_gap, widths).iter().map(|&(_, w)| w).fold(0.0, f32::max)
+        }
+        Ruling::Grid { cols, cell, gap, .. } => (*cols).max(1) as f32 * (cell.0 + gap.0),
+        // Inline tables inside template form cells have their own cell width, not the page's.
+        Ruling::Table { .. } => return Vec::new(),
+    };
+    let pitch = p.line_height;
+    let selected = |r: &std::ops::Range<usize>| within.start <= r.start && r.end <= within.end;
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < f.chars.len() {
+        let Some(Some(Block::Table { cols, .. })) = f.blocks.get(i) else {
+            i += 1;
+            continue;
+        };
+        if f.chars.get(i) != Some(&super::OBJECT) {
+            i += 1;
+            continue;
+        }
+        let is_picture = |k: usize| matches!(f.blocks.get(k), Some(Some(Block::Picture { .. })));
+        let Some(end) = super::table_end(f.chars, i, is_picture) else {
+            i += 1;
+            continue;
+        };
+        let cells = table_cells(f.chars, i, end);
+        // Same table geometry as `lay_table`: max run size sets the table's em / padding, and
+        // over-wide columns shrink proportionally to the line.
+        let mut max_factor = 0.0f32;
+        let mut any_char = false;
+        for r in &cells {
+            for k in r.clone() {
+                let factor = f.styles.get(k).copied().flatten().map_or(1.0, |s| s.factor());
+                max_factor = max_factor.max(factor);
+                any_char = true;
+            }
+        }
+        let tscale = if any_char { max_factor.clamp(0.01, 1.0) } else { 1.0 };
+        let em = EM_UNITS * p.mm_per_unit * tscale;
+        let pad = em * 0.3;
+        let ncols = cols.len().max(1);
+        let mut widths: Vec<f32> = if cols.is_empty() { vec![40.0] } else { cols.iter().map(|w| w.max(2.0 * pad + 1.0)).collect() };
+        let total: f32 = widths.iter().sum();
+        if line_w.is_finite() && total > line_w {
+            let k = line_w / total;
+            widths.iter_mut().for_each(|w| *w *= k);
+        }
+        let rebase = |st: Option<CharStyle>| -> Option<CharStyle> {
+            if (tscale - 1.0).abs() < f32::EPSILON {
+                st
+            } else {
+                match st {
+                    Some(s) => Some(CharStyle { scale: s.scale / tscale, ..s }),
+                    None => Some(CharStyle { scale: 1.0 / tscale, ..Default::default() }),
+                }
+            }
+        };
+        let mut states = Vec::with_capacity(cells.len());
+        for (c, r) in cells.iter().enumerate() {
+            if r.is_empty() {
+                states.push(State::Fine);
+                continue;
+            }
+            let chars = &f.chars[r.clone()];
+            if chars.iter().all(|ch| ch.is_whitespace()) {
+                states.push(State::Fine);
+                continue;
+            }
+            if chars.iter().any(|&ch| matches!(ch, '\n' | super::OBJECT | super::TABLE_END | super::CELL_BREAK)) {
+                states.push(State::Blocked);
+                continue;
+            }
+            let avail = widths[c % ncols] - 2.0 * pad;
+            if avail <= 0.0 || avail.is_nan() {
+                states.push(State::Blocked);
+                continue;
+            }
+            let base: Vec<Option<CharStyle>> = (r.start..r.end).map(|k| rebase(f.styles.get(k).copied().flatten())).collect();
+            let ids = &f.ids[r.clone()];
+            let doc = sub_layout(p, f, font, chars, ids, Some(r.clone()), &base, tscale, avail, pitch);
+            if doc.lines.len() <= 1 {
+                states.push(State::Fine);
+                continue;
+            }
+            if doc.lines.len() > 2 {
+                let flat = sub_layout(p, f, font, chars, ids, Some(r.clone()), &base, tscale, f32::INFINITY, pitch);
+                match balanced_split(&flat, chars.len(), avail) {
+                    Some((k, _)) => states.push(State::BalanceOnly { range: r.clone(), at: r.start + k }),
+                    None => states.push(State::Blocked),
+                }
+                continue;
+            }
+            if doc.lines.len() != 2 {
+                states.push(State::Blocked);
+                continue;
+            }
+            let second = doc.lines[1];
+            let spill = chars
+                .get(second.start.min(chars.len())..second.end.min(chars.len()))
+                .map_or(0, |s| s.iter().filter(|c| !c.is_whitespace()).count());
+            if !(1..=2).contains(&spill) {
+                states.push(State::Blocked);
+                continue;
+            }
+            let scaled = |factor: f32| -> Vec<Option<CharStyle>> {
+                base.iter().map(|st| { let mut s = st.unwrap_or_default(); s.scale *= factor; Some(s) }).collect()
+            };
+            let fits = |factor: f32| {
+                let styles = scaled(factor);
+                sub_layout(p, f, font, chars, ids, Some(r.clone()), &styles, tscale, avail, pitch).lines.len() <= 1
+            };
+            if !fits(MIN_SCALE) {
+                states.push(State::Blocked);
+                continue;
+            }
+            let (mut lo, mut hi) = (MIN_SCALE, 1.0f32);
+            for _ in 0..12 {
+                let mid = (lo + hi) * 0.5;
+                if fits(mid) { lo = mid } else { hi = mid }
+            }
+            // Balanced-break fallback: choose the split with the smallest width difference that
+            // still fits both halves in the cell, and only when it beats the natural wrap.
+            let mut balance = None;
+            let flat = sub_layout(p, f, font, chars, ids, Some(r.clone()), &base, tscale, f32::INFINITY, pitch);
+            if flat.boxes.len() == chars.len() && chars.len() >= 2 {
+                let x0 = flat.boxes[0].x0;
+                let x_end = flat.boxes[chars.len() - 1].x1;
+                let split = |k: usize| (flat.boxes[k - 1].x1 - x0, x_end - flat.boxes[k].x0);
+                let cur_k = doc.lines[0].end.min(chars.len());
+                if cur_k > 0 && cur_k < chars.len() {
+                    let (cp, cs) = split(cur_k);
+                    let cur_cost = (cp - cs).abs();
+                    if let Some((k, cost)) = balanced_split(&flat, chars.len(), avail)
+                        && k != cur_k
+                        && cost + 1e-3 < cur_cost
+                    {
+                        balance = Some(r.start + k);
+                    }
+                }
+            }
+            states.push(State::Candidate { range: r.clone(), factor: lo * 0.98, balance });
+        }
+        let rows = cells.len().div_ceil(ncols);
+        for row in 0..rows {
+            let start = row * ncols;
+            let end = (start + ncols).min(cells.len());
+            let wrapped = &states[start..end];
+            let any = wrapped.iter().any(|s| !matches!(s, State::Fine));
+            if !any {
+                continue;
+            }
+            let all_compress = wrapped.iter().all(|s| match s {
+                State::Fine => true,
+                State::Candidate { range, .. } => selected(range),
+                State::BalanceOnly { .. } | State::Blocked => false,
+            });
+            for s in wrapped {
+                match s {
+                    State::Fine | State::Blocked => {}
+                    State::BalanceOnly { range, at } if selected(range) => {
+                        out.push(TableCellFix::Balance { at: *at });
+                    }
+                    State::BalanceOnly { .. } => {}
+                    State::Candidate { range, factor, balance } if all_compress => {
+                        out.push(TableCellFix::Shrink { range: range.clone(), factor: *factor });
+                    }
+                    State::Candidate { range, balance, .. } if selected(range) => {
+                        if let Some(at) = balance {
+                            out.push(TableCellFix::Balance { at: *at });
+                        }
+                    }
+                    State::Candidate { .. } => {}
+                }
+            }
+        }
+        i = end + 1;
+    }
+    out
 }

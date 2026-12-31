@@ -84,6 +84,11 @@ impl PenKakuApp {
                             .tooltip("从选中的字符继续书写被中断的页面")
                             .on_click(cx.listener(|t, _: &ClickEvent, _w, cx| t.open_resume(cx)))
                             .into_any_element(),
+                        small("write-redo", "局部重写", IconName::Redo)
+                            .disabled(!connected || running)
+                            .tooltip("只重写选中的文字（用于墨迹淡或断墨）")
+                            .on_click(cx.listener(|t, _: &ClickEvent, w, cx| t.open_local_rewrite(w, cx)))
+                            .into_any_element(),
                         small("write-sd", "上传 SD 卡", IconName::Upload)
                             .disabled(running)
                             .tooltip("上传此页到无线控制板的SD卡并开始书写（炽写 ESP32 固件）")
@@ -123,10 +128,18 @@ impl PenKakuApp {
                         },
                         small("pen-calib-ribbon", "落笔校准…", IconName::PencilLine)
                             .disabled(!connected || running)
-                            .tooltip("画一排深浅不同的线，点选最合适的一条来设定落笔高度")
+                            .tooltip("画一排深浅不同的线，点选最合适的一条来设定落笔高度；换笔后只需重做此校准")
                             .on_click(cx.listener(|t, _: &ClickEvent, w, cx| {
                                 t.show_device_pane();
                                 t.device.update(cx, |d, cx| d.open_pen_calibration(w, cx));
+                            }))
+                            .into_any_element(),
+                        small("depth-calib-ribbon", "深度校准…", IconName::Grid3x3)
+                            .disabled(!connected || running)
+                            .tooltip("3×3 网格测量机器底板倾斜；换笔后只需重做单点落笔校准")
+                            .on_click(cx.listener(|t, _: &ClickEvent, w, cx| {
+                                t.show_device_pane();
+                                t.device.update(cx, |d, cx| d.open_depth_calibration(w, cx));
                             }))
                             .into_any_element(),
                         small("ruling", "绘制框架线", IconName::Grid3x3)

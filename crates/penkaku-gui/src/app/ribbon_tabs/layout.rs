@@ -161,16 +161,20 @@ impl PenKakuApp {
                 "typeset",
                 "行距与排版",
                 h_flex().gap_1().child(ribbon::rows(
-                    150.0,
+                    168.0,
                     [
                         ribbon::row()
                             .child(ribbon::field_label("行距", cx))
                             .child(div().flex_1().child(NumberInput::new(&self.line_height).small().accessibility_label("行距").suffix("mm").disabled(!free_lines)))
                             .into_any_element(),
                         ribbon::row()
+                            .child(ribbon::field_label("字距", cx))
+                            .child(div().flex_1().child(NumberInput::new(&self.char_spacing).small().accessibility_label("字距").suffix("mm")))
+                            .into_any_element(),
+                        ribbon::row()
                             .text_xs()
                             .text_color(muted)
-                            .child(if free_lines { "空白页的行间距" } else { "模板自带行距" })
+                            .child("行距仅空白页；字距用于行排页")
                             .into_any_element(),
                     ],
                 ))

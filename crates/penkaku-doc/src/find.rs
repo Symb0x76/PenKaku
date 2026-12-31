@@ -4,6 +4,8 @@
 
 use std::ops::Range;
 
+use penkaku_core::layout::ArrowSpan;
+
 use crate::EditDoc;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -91,37 +93,87 @@ pub fn punct_spaces(hay: &[char], within: Range<usize>) -> Vec<Range<usize>> {
 
 /// Arrows and the operators a hand writes without spaces around them.
 fn is_operator(c: char) -> bool {
-    matches!(c, '=' | '+' | '<' | '>' | '→' | '←' | '↔' | '⇒' | '⇐' | '⇔')
+    matches!(c, '=' | '+' | '<' | '>' | '→' | '←' | '↔' | '⇒' | '⇐' | '⇔' | '⟶' | '⟵' | '⟷' | '⟹' | '⟸' | '⟺')
 }
 
 /// Every run of spaces inside `within` (on one line) next to an operator or arrow: `21H -> 20H`,
-/// `a = b + c`. A lone `-` stays spaced (it may be a minus or a dash); `->` counts as an arrow.
+/// `a = b + c`, `<---- x`, `x ----> y`. A lone `-` stays spaced (it may be a minus or a dash).
 pub fn operator_spaces(hay: &[char], within: Range<usize>) -> Vec<Range<usize>> {
-    // `-` belongs to an arrow when it follows `<` or precedes `>`.
     gap_runs_at(hay, within, |before, rest| {
         let (l, r) = (before[before.len() - 1], rest[0]);
-        let arrow_dash = |c: char, other: Option<&char>, end: char| c == '-' && other == Some(&end);
-        is_operator(l) || is_operator(r) || arrow_dash(r, rest.get(1), '>') || arrow_dash(l, before.len().checked_sub(2).map(|k| &before[k]), '<')
+        is_operator(l) || is_operator(r) || left_arrow_shaft(before) || right_arrow_shaft(rest)
     })
 }
 
-/// ASCII arrows a hand writes as one arrow, longest first.
-const ARROWS: [(&str, char); 5] = [("<->", '↔'), ("<=>", '⇔'), ("->", '→'), ("<-", '←'), ("=>", '⇒')];
+/// Whether the dash run ending at the end of `before` is the shaft of a left arrow (`<---`).
+fn left_arrow_shaft(before: &[char]) -> bool {
+    let mut j = before.len();
+    if j == 0 || before[j - 1] != '-' {
+        return false;
+    }
+    while j > 0 && before[j - 1] == '-' {
+        j -= 1;
+    }
+    j > 0 && before[j - 1] == '<'
+}
 
-/// Every ASCII arrow (`->`, `<-`, `=>`, `<->`, `<=>`) inside `within`, with the arrow it becomes.
-pub fn ascii_arrows(hay: &[char], within: Range<usize>) -> Vec<(Range<usize>, char)> {
+/// Whether the dash run starting at `rest` is the shaft of a right arrow (`--->`).
+fn right_arrow_shaft(rest: &[char]) -> bool {
+    let mut j = 0;
+    while j < rest.len() && rest[j] == '-' {
+        j += 1;
+    }
+    j > 0 && rest.get(j) == Some(&'>')
+}
+
+/// An ASCII arrow at `i` (inside `end`): `<` / `>` heads and a shaft of one or more `-` or `=`
+/// characters, e.g. `<-`, `<----`, `-->`, `----->`, `<=>`, `<===>`. A shaft of 3+ characters
+/// becomes the corresponding long arrow (`⟵ ⟶ ⟷ ⟸ ⟹ ⟺`), 1–2 the short one (`← → ↔ ⇐ ⇒ ⇔`).
+/// Returns its length and the arrow it becomes.
+fn ascii_arrow_at(hay: &[char], i: usize, end: usize) -> Option<(usize, char, ArrowSpan)> {
+    let at = |k: usize| (k < end).then(|| hay.get(k)).flatten().copied();
+    let mut j = i;
+    let left = at(j) == Some('<');
+    if left {
+        j += 1;
+    }
+    let shaft = at(j)?;
+    if !matches!(shaft, '-' | '=') {
+        return None;
+    }
+    let shaft_start = j;
+    while j < end && at(j) == Some(shaft) {
+        j += 1;
+    }
+    // Mixed shafts (`-==>`) are not an arrow.
+    if matches!(at(j), Some('-' | '=')) {
+        return None;
+    }
+    let shaft_len = j - shaft_start;
+    let long = shaft_len >= 3;
+    let right = at(j) == Some('>');
+    let arrow = match (left, right, shaft) {
+        (true, true, '-') => if long { '⟷' } else { '↔' },
+        (true, true, '=') => if long { '⟺' } else { '⇔' },
+        (false, true, '-') => if long { '⟶' } else { '→' },
+        (false, true, '=') => if long { '⟹' } else { '⇒' },
+        (true, false, '-') => if long { '⟵' } else { '←' },
+        _ => return None,
+    };
+    let span = ArrowSpan { left, right, shaft: shaft_len as u32, double: shaft == '=' };
+    Some((j + usize::from(right) - i, arrow, span))
+}
+
+/// Every ASCII arrow (`->`, `<-`, `=>`, `<->`, `<=>` with any number of shaft characters)
+/// inside `within`, with the arrow it becomes (long arrows for 3+ shaft chars).
+pub fn ascii_arrows(hay: &[char], within: Range<usize>) -> Vec<(Range<usize>, char, ArrowSpan)> {
     let end = within.end.min(hay.len());
     let mut out = Vec::new();
     let mut i = within.start;
     while i < end {
-        let hit = ARROWS.iter().find(|(pat, _)| {
-            let n = pat.chars().count();
-            i + n <= end && hay[i..i + n].iter().copied().eq(pat.chars())
-        });
-        match hit {
-            Some((pat, arrow)) => {
-                let n = pat.chars().count();
-                out.push((i..i + n, *arrow));
+        match ascii_arrow_at(hay, i, end) {
+            Some((n, arrow, span)) => {
+                out.push((i..i + n, arrow, span));
                 i += n;
             }
             None => i += 1,
@@ -253,6 +305,41 @@ pub fn final_periods(hay: &[char], within: Range<usize>) -> Vec<Range<usize>> {
         .collect()
 }
 
+/// The blank lines at the start of `within` (only when it starts at a line start): the range
+/// covering them including their line breaks, and how many lines it is. A line is blank when
+/// only whitespace is on it; a final blank line at the end of the text may have no line break.
+pub fn leading_blank_lines(hay: &[char], within: Range<usize>) -> Option<(Range<usize>, usize)> {
+    let end = within.end.min(hay.len());
+    let start = within.start.min(end);
+    if start > 0 && hay[start - 1] != '\n' {
+        return None;
+    }
+    let mut i = start;
+    let mut lines = 0;
+    while i < end {
+        let line_end = hay[i..end].iter().position(|&c| c == '\n').map(|k| i + k);
+        let content_end = line_end.unwrap_or(end);
+        if !hay[i..content_end].iter().all(|c| c.is_whitespace()) {
+            break;
+        }
+        match line_end {
+            Some(nl) => {
+                i = nl + 1;
+                lines += 1;
+            }
+            None => {
+                // The last blank line only counts when the whole line (to the text end) is selected.
+                if end < hay.len() {
+                    break;
+                }
+                i = end;
+                lines += 1;
+            }
+        }
+    }
+    (lines > 0).then_some((start..i, lines))
+}
+
 /// Every run of spaces inside `within` (on one line) whose neighbours `hit(left, right)` accepts,
 /// left to right.
 fn gap_runs(hay: &[char], within: Range<usize>, hit: impl Fn(char, char) -> bool) -> Vec<Range<usize>> {
@@ -285,6 +372,15 @@ fn gap_runs_at(hay: &[char], within: Range<usize>, hit: impl Fn(&[char], &[char]
 }
 
 impl EditDoc {
+    /// 消除首行空行: the blank lines at the start of the selection or the whole text (one undo
+    /// step); returns how many blank lines were removed.
+    pub fn remove_leading_blank_lines(&mut self) -> usize {
+        let within = self.clean_range();
+        let Some((range, lines)) = leading_blank_lines(self.chars(), within.clone()) else { return 0 };
+        self.apply_clean(within, vec![(range, String::new())]);
+        lines
+    }
+
     /// 一键消除中英/中数空格 in the selection, or the whole text when nothing is selected (one
     /// undo step); returns how many runs were removed.
     pub fn remove_cjk_latin_spaces(&mut self) -> usize {
@@ -340,10 +436,20 @@ impl EditDoc {
     /// undo step); returns how many were replaced.
     pub fn join_arrows(&mut self) -> usize {
         let within = self.clean_range();
+        self.replace_arrows(within).1
+    }
+
+    /// Replace ASCII arrows inside `within` with their arrow chars, storing the source span on
+    /// each char so layout keeps the pre-连笔 width (one undo step); returns the advanced range
+    /// and how many arrows were replaced.
+    fn replace_arrows(&mut self, within: Range<usize>) -> (Range<usize>, usize) {
         let hits = ascii_arrows(self.chars(), within.clone());
-        let n = hits.len();
-        self.apply_clean(within, hits.into_iter().map(|(r, c)| (r, c.to_string())).collect());
-        n
+        if hits.is_empty() {
+            return (within, 0);
+        }
+        let removed: usize = hits.iter().map(|(r, ..)| r.len()).sum();
+        let added = self.replace_arrows_spanned(hits);
+        (within.start..(within.end + added).saturating_sub(removed), added)
     }
 
     /// 标点半角: `，；：！？（）` become `,;:!?()` in the selection or the whole text (one undo
@@ -379,29 +485,37 @@ impl EditDoc {
     /// The arrows 箭头写成一笔 would write in the selection or the whole text (each once), so
     /// the caller can check the font has them first.
     pub fn arrows_to_join(&self) -> Vec<char> {
-        let mut v: Vec<char> = ascii_arrows(self.chars(), self.clean_range()).into_iter().map(|(_, c)| c).collect();
+        let mut v: Vec<char> = ascii_arrows(self.chars(), self.clean_range()).into_iter().map(|(_, c, _)| c).collect();
         v.sort_unstable();
         v.dedup();
         v
     }
 
-    /// 一键按手写整理: every clean-up in turn (箭头 when `arrows`, 标点半角, then the 符号 /
-    /// 标点 / 中英 spaces) on the selection or the whole text, as one undo step; returns how many
-    /// changes were made. Without `arrows`, `->` keeps its two characters (spaces around it
-    /// still go).
+    /// 一键按手写整理: every clean-up in turn (首行空行 first, then 箭头 when `arrows`, 标点半角,
+    /// then the 符号 / 中英 / 标点 spaces) on the selection or the whole text, as one undo step;
+    /// returns how many changes were made. Without `arrows`, `->` keeps its two characters
+    /// (spaces around it still go).
     pub fn clean_for_handwriting(&mut self, arrows: bool) -> usize {
         let mark = self.undo_mark();
         let mut within = self.clean_range();
         let mut n = 0;
+        if let Some((range, lines)) = leading_blank_lines(self.chars(), within.clone()) {
+            n += lines;
+            within = self.apply_clean(within, vec![(range, String::new())]);
+        }
+        if arrows {
+            let (next, replaced) = self.replace_arrows(within);
+            within = next;
+            n += replaced;
+        }
         type Pass = fn(&[char], Range<usize>) -> Vec<(Range<usize>, String)>;
-        let arrow_pass: Pass = |h, w| ascii_arrows(h, w).into_iter().map(|(r, c)| (r, c.to_string())).collect();
         let passes: [Pass; 4] = [
             |h, w| fullwidth_punct(h, w).into_iter().map(|(r, c)| (r, c.to_string())).collect(),
             |h, w| operator_spaces(h, w).into_iter().map(|r| (r, String::new())).collect(),
-            |h, w| punct_spaces(h, w).into_iter().map(|r| (r, String::new())).collect(),
             |h, w| cjk_latin_spaces(h, w).into_iter().map(|r| (r, String::new())).collect(),
+            |h, w| punct_spaces(h, w).into_iter().map(|r| (r, String::new())).collect(),
         ];
-        for pass in arrows.then_some(arrow_pass).into_iter().chain(passes) {
+        for pass in passes {
             let edits = pass(self.chars(), within.clone());
             n += edits.len();
             within = self.apply_clean(within, edits);
@@ -498,6 +612,72 @@ mod tests {
     }
 
     #[test]
+    fn arrows_with_many_shaft_chars_become_one_arrow() {
+        let mut d = EditDoc::from_text("a <---- b ----> c <----> d ===> e <===> f <-- g <= h");
+        assert_eq!(d.remove_operator_spaces(), 14);
+        assert_eq!(d.text(), "a<----b---->c<---->d===>e<===>f<--g<=h");
+        let before = d.text();
+        assert_eq!(d.join_arrows(), 6);
+        assert_eq!(d.text(), "a⟵b⟶c⟷d⟹e⟺f←g<=h");
+        let spans: Vec<_> = (0..d.len()).filter_map(|i| d.document().attrs(i).tuning.and_then(|t| t.arrow)).collect();
+        assert_eq!(spans.len(), 6);
+        assert_eq!(spans[0], ArrowSpan { left: true, right: false, shaft: 4, double: false });
+        assert_eq!(spans[1], ArrowSpan { left: false, right: true, shaft: 4, double: false });
+        assert_eq!(spans[2], ArrowSpan { left: true, right: true, shaft: 4, double: false });
+        assert_eq!(spans[3], ArrowSpan { left: false, right: true, shaft: 3, double: true });
+        assert_eq!(spans[4], ArrowSpan { left: true, right: true, shaft: 3, double: true });
+        assert_eq!(spans[5], ArrowSpan { left: true, right: false, shaft: 2, double: false });
+        assert!(d.undo());
+        assert_eq!(d.text(), before);
+        // 1–2 shaft chars stay short; 3+ become long; a lone `<=` is not an arrow.
+        let mut d = EditDoc::from_text("<---> <= <-> <==> <-------- -------->");
+        assert_eq!(d.join_arrows(), 5);
+        assert_eq!(d.text(), "⟷ <= ↔ ⇔ ⟵ ⟶");
+    }
+
+    #[test]
+    fn leading_blank_lines_go_only_at_the_start() {
+        let src = "\n \t\n\u{3000}\n第一行  \n\n第二行";
+        let mut d = EditDoc::from_text(src);
+        assert_eq!(d.remove_leading_blank_lines(), 3);
+        assert_eq!(d.text(), "第一行  \n\n第二行");
+        assert!(d.undo());
+        assert_eq!(d.text(), src);
+        assert!(!d.undo());
+        // Indentation on the first text line and blank lines further in stay.
+        let mut d = EditDoc::from_text("  第一行\n\n第二行");
+        assert_eq!(d.remove_leading_blank_lines(), 0);
+        assert_eq!(d.text(), "  第一行\n\n第二行");
+        // Only the selected range: a blank line at its start goes, a partial line does not.
+        let mut d = EditDoc::from_text("甲\n\n \n乙");
+        d.select_range(2..6);
+        assert_eq!(d.remove_leading_blank_lines(), 2);
+        assert_eq!(d.text(), "甲\n乙");
+        let mut d = EditDoc::from_text("甲\n   \n乙");
+        d.select_range(3..4);
+        assert_eq!(d.remove_leading_blank_lines(), 0);
+        assert_eq!(d.text(), "甲\n   \n乙");
+    }
+
+    #[test]
+    fn handwriting_cleanup_removes_leading_blank_lines_with_everything_else() {
+        let src = "\n \nSP：21H -> 20H\n\n下一行";
+        let mut d = EditDoc::from_text(src);
+        assert!(d.clean_for_handwriting(true) > 0);
+        assert_eq!(d.text(), "SP:21H→20H\n\n下一行");
+        assert!(d.undo());
+        assert_eq!(d.text(), src);
+        // One-click clean-up respects the selection and its order: the leading blanks go first,
+        // then the arrow and spaces inside the selected text are still cleaned.
+        let mut d = EditDoc::from_text("开头\n\n \nA：1 -> 2\n尾");
+        d.select_range(3..13);
+        assert!(d.clean_for_handwriting(true) > 0);
+        assert_eq!(d.text(), "开头\nA:1→2\n尾");
+        assert!(d.undo());
+        assert_eq!(d.text(), "开头\n\n \nA：1 -> 2\n尾");
+    }
+
+    #[test]
     fn fullwidth_punct_goes_half() {
         let mut d = EditDoc::from_text("甲：乙；丙，丁！（戊）？。、");
         assert_eq!(d.halve_punct(), 7);
@@ -519,6 +699,22 @@ mod tests {
         d.clean_for_handwriting(true);
         // `，` turns into `,`, which keeps English spacing before a Latin word.
         assert_eq!(d.text(), "a→b, c\nd -> e");
+    }
+
+    #[test]
+    fn handwriting_cleanup_removes_spaces_around_converted_long_arrows() {
+        let mut d = EditDoc::from_text("PA0  <--------  S1\nPC0  -------->  LED1");
+        assert!(d.clean_for_handwriting(true) > 0);
+        assert_eq!(d.text(), "PA0⟵S1\nPC0⟶LED1");
+        assert!(d.undo());
+    }
+
+    #[test]
+    fn handwriting_cleanup_halves_punctuation_before_punct_spaces() {
+        let mut d = EditDoc::from_text("中 ， A");
+        assert!(d.clean_for_handwriting(true) > 0);
+        assert_eq!(d.text(), "中, A");
+        assert!(d.undo());
     }
 
     #[test]

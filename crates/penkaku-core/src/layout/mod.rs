@@ -18,6 +18,7 @@ use crate::handwriting::{HandwritingStyle, Jitter, SALT_DEFORM, is_cjk, rng_for}
 mod block;
 #[cfg(test)]
 mod block_tests;
+pub use block::{TableCellFix, adjust_table_cells};
 pub mod inspect;
 pub mod kinsoku;
 mod pen;
@@ -46,6 +47,20 @@ pub enum Align {
     Justify,
 }
 
+/// The ASCII arrow an arrow character replaced (`<--------`, `===>` …), kept so 箭头写成一笔
+/// can draw it with the same span as the source characters. Internal layout metadata (stored on
+/// the character's `Tuning`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ArrowSpan {
+    pub left: bool,
+    pub right: bool,
+    /// Number of shaft characters (`-` or `=`).
+    pub shaft: u32,
+    /// Shaft character was `=` rather than `-`.
+    pub double: bool,
+}
+
 /// 字符微调: a per-character nudge, size and shape change. Identity = `Tuning::default()`.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -60,11 +75,14 @@ pub struct Tuning {
     pub width: f32,
     /// 变形: each bump draws a new deformation for this character.
     pub reroll: u32,
+    /// Source ASCII arrow (only on an arrow converted by 箭头写成一笔).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arrow: Option<ArrowSpan>,
 }
 
 impl Default for Tuning {
     fn default() -> Self {
-        Self { dx_mm: 0.0, dy_mm: 0.0, scale: 1.0, width: 1.0, reroll: 0 }
+        Self { dx_mm: 0.0, dy_mm: 0.0, scale: 1.0, width: 1.0, reroll: 0, arrow: None }
     }
 }
 
@@ -418,6 +436,24 @@ pub struct CellInfo {
     pub overflow_from: Option<usize>,
 }
 
+/// One stroke of an inline table frame: its index in that page's `strokes` and its original
+/// endpoints (layout coordinates) before any output-order reversal.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrameLine {
+    pub stroke: usize,
+    pub a: (f32, f32),
+    pub b: (f32, f32),
+}
+
+/// An inline table's frame strokes on one page (a table split across pages has one group per
+/// page part), tagged by its anchor char.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableFrame {
+    pub page: usize,
+    pub anchor: usize,
+    pub lines: Vec<FrameLine>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Document {
     pub pages: Vec<Page>,
@@ -439,6 +475,8 @@ pub struct Document {
     pub grid: bool,
     /// Table forms: every filled cell, in writing order.
     pub cells: Vec<CellInfo>,
+    /// Inline table frame strokes per page, in layout order (for path-plan ordering in output).
+    pub table_frames: Vec<TableFrame>,
     /// Objects that could not be drawn: (anchor char index, message), e.g. a Mermaid syntax error.
     pub block_errors: Vec<(usize, String)>,
     /// The spaces left for pictures, in text order (the picture sheet prints them at these sizes).
@@ -578,7 +616,8 @@ pub struct PageParams {
     /// mm per glyph unit (character size). ChiXie3 derives it from font size × PXScale; the
     /// calibrated value comes from M1 (see docs/protocol.md). TODO: verify against capture A.
     pub mm_per_unit: f32,
-    /// Extra mm added after each glyph's advance (character spacing).
+    /// Extra mm added after each glyph's advance (字间距). Added on top of 随机排布's jitter
+    /// spacing; grid and table cells keep their own pitch.
     pub char_spacing: f32,
     /// Advance in mm for ' ' when the font has no space glyph, and for missing characters.
     pub space_width: f32,
@@ -588,7 +627,8 @@ pub struct PageParams {
     pub origin: (f32, f32),
     /// `None`: one unbounded page (CLI default). `Some`: wrap at `width`, new page past `height`.
     pub page: Option<PageBox>,
-    /// Handwriting jitter. When enabled it replaces `char_spacing` and `space_width`.
+    /// Handwriting jitter. When enabled it replaces `space_width` and adds its own per-char
+    /// spacing (`char_spacing` still applies).
     pub style: HandwritingStyle,
     pub deformation: Deformation,
     /// Line placement; anything but `Free` needs `page`.
@@ -1085,8 +1125,8 @@ fn layout_pass(f: &Flow, font: &(impl Glyphs + ?Sized), p: &PageParams, fits: &[
                     pen.cx += jit.space(prev, id) * f;
                 } else {
                     pen.cx += font.space().map(|gl| gl.advance * s).unwrap_or(p.space_width) * f;
-                    pen.cx += p.char_spacing;
                 }
+                pen.cx += p.char_spacing;
                 pen.push_box(x0);
                 continue;
             }
@@ -1096,14 +1136,21 @@ fn layout_pass(f: &Flow, font: &(impl Glyphs + ?Sized), p: &PageParams, fits: &[
                 continue;
             }
             HALF_SPACE => {
-                let full = if jitter_on { jit.space(prev, id) } else { font.space().map(|gl| gl.advance * s).unwrap_or(p.space_width) + p.char_spacing };
+                let full = (if jitter_on { jit.space(prev, id) } else { font.space().map(|gl| gl.advance * s).unwrap_or(p.space_width) }) + p.char_spacing;
                 pen.cx += full / 2.0;
                 pen.push_box(x0);
                 continue;
             }
             _ => {}
         }
-        let Some(glyph) = font.glyph(ch, id) else {
+        let t = tune(i);
+        let st = style(i);
+        // A formatted char's size: exactly `s` when plain (keeps the golden bytes).
+        let sf = if st.is_plain() { s } else { s * st.factor() };
+        let gap_mm = (if jitter_on { (p.style.char_spacing_en.min + p.style.char_spacing_en.max) * 0.5 } else { 0.0 }) + p.char_spacing;
+        let arrow_glyph = t.arrow.and_then(|span| crate::font::spanned_arrow(font, id, span, if sf > 1e-6 { gap_mm / sf } else { 0.0 }));
+        let glyph = arrow_glyph.as_ref().or_else(|| font.glyph(ch, id));
+        let Some(glyph) = glyph else {
             if !pen.doc.missing.contains(&ch) {
                 pen.doc.missing.push(ch);
             }
@@ -1111,15 +1158,13 @@ fn layout_pass(f: &Flow, font: &(impl Glyphs + ?Sized), p: &PageParams, fits: &[
             if jitter_on {
                 pen.cx += jit.space(Some(ch), id);
             } else {
-                pen.cx += p.space_width + p.char_spacing;
+                pen.cx += p.space_width;
             }
+            pen.cx += p.char_spacing;
             pen.push_box(x0);
             prev = Some(ch);
             continue;
         };
-        let st = style(i);
-        // A formatted char's size: exactly `s` when plain (keeps the golden bytes).
-        let sf = if st.is_plain() { s } else { s * st.factor() };
         // Wrap before a glyph that would cross the right edge (never on an empty line).
         if p.page.is_some() && pen.cx > 0.0 && pen.cx + glyph.advance * sf > pen.line_w {
             // A run of ASCII letters and digits (`24H`, `hello`) moves down whole, unless it
@@ -1143,13 +1188,12 @@ fn layout_pass(f: &Flow, font: &(impl Glyphs + ?Sized), p: &PageParams, fits: &[
         let x0 = pen.cx;
         // `line_x + cx` is exactly `cx` on Free ruling (line_x = 0), keeping the golden bytes.
         let (cx, line_top) = (pen.line_x + pen.cx, pen.text_top);
-        let t = tune(i);
         if !t.is_identity() || !st.is_plain() {
             // 字符微调: drawn like a grid cell's char (same jitter and deformation), moved,
             // resized and re-rolled; the tuning leaves the advance, so neighbours stay put.
             // 字符格式 sizes the char and its advance.
             draw_char(&mut pen, font, &mut jit, ch, id, cx, s, s, 0.0, t, st);
-            pen.cx += glyph.advance * sf + if jitter_on { jit.spacing(ch, id) } else { p.char_spacing };
+            pen.cx += glyph.advance * sf + if jitter_on { jit.spacing(ch, id) } else { 0.0 } + p.char_spacing;
         } else if !jitter_on && !deform_on {
             for stroke in &glyph.strokes {
                 pen.page.strokes.push(
@@ -1176,7 +1220,7 @@ fn layout_pass(f: &Flow, font: &(impl Glyphs + ?Sized), p: &PageParams, fits: &[
                         .collect(),
                 );
             }
-            pen.cx += glyph.advance * s + if jitter_on { jit.spacing(ch, id) } else { p.char_spacing };
+            pen.cx += glyph.advance * s + if jitter_on { jit.spacing(ch, id) } else { 0.0 } + p.char_spacing;
         }
         pen.push_box(x0);
         prev = Some(ch);

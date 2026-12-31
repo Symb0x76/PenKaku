@@ -42,6 +42,12 @@ use penkaku_core::font::library::FontKey;
 use penkaku_template::TemplateStore;
 use gpui_kit::*;
 
+/// Dialog submit / action callbacks shared by the views.
+#[allow(clippy::type_complexity)]
+pub(crate) type SubmitFn = std::rc::Rc<dyn Fn(&mut Window, &mut App) -> bool>;
+#[allow(clippy::type_complexity)]
+pub(crate) type ActionFn = std::rc::Rc<dyn Fn(&mut Window, &mut App)>;
+
 use crate::app::PenKakuApp;
 use crate::state::AppState;
 
@@ -113,7 +119,7 @@ fn main() {
         gpui_kit::init(cx);
         doc_view::bind_keys(cx);
         find_bar::bind_keys(cx);
-        ribbon::set_theme(settings.ui.dark, None, cx);
+        ribbon::apply_theme(settings.ui.theme, None, cx);
         // Templates: one SVG each in the library folders; the old templates.toml migrates once.
         let templates_path = TemplateStore::path_next_to(&settings_path);
         let template_lib = penkaku_template::library::TemplateLibrary::new(

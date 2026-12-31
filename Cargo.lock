@@ -5106,6 +5106,7 @@ version = "0.1.1"
 dependencies = [
  "directories",
  "jieba-rs",
+ "log",
  "notify",
  "proptest",
  "quick-xml 0.41.0",

@@ -35,7 +35,9 @@ impl PenKakuApp {
             3 => self.tab_device(cx),
             _ => self.tab_view(cx),
         };
-        h_flex().h_full().px_1().child(body).into_any_element()
+        // Wider tabs (especially with the contextual table tools on 开始) scroll horizontally
+        // instead of clipping the right-hand groups.
+        h_flex().id("ribbon-body").h_full().px_1().overflow_x_scroll().child(body).into_any_element()
     }
 
     /// 第 X / N 页 ▾: which page 书写 writes.

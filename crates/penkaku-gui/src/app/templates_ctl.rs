@@ -192,7 +192,7 @@ impl PenKakuApp {
     #[inline(never)]
     pub(super) fn bs_gallery(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let (border, hover, muted, accent, warn) = (theme.border, theme.secondary, theme.muted_foreground, theme.primary, theme.warning);
+        let (border, hover, muted, accent, warn, stage) = (theme.border, theme.secondary, theme.muted_foreground, theme.primary, theme.warning, theme.muted);
         let g = &self.gallery;
         let query = g.search.read(cx).value().trim().to_string();
         let tabs = TabBar::new("gal-tab")
@@ -240,7 +240,7 @@ impl PenKakuApp {
                 .rounded_md()
                 .cursor_pointer()
                 .hover(|s| s.bg(hover))
-                .child(div().w(px(134.)).h(px(176.)).border_1().border_color(border).bg(gpui_kit::white()).child(preview(t, gpui_kit::white(), border)))
+                .child(div().w(px(134.)).h(px(176.)).border_1().border_color(border).bg(stage).child(preview(t, gpui_kit::white(), border)))
                 .child(div().text_sm().text_center().truncate().child(name))
                 .child(div().text_xs().text_center().text_color(muted).child(kind))
         };

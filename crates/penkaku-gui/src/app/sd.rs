@@ -1,6 +1,8 @@
 //! 上传SD卡书写: send the current page to the wireless board's SD card (`/chixie_task/`) and run
 //! it there, so a long page needs no streaming link. Only 炽写 ESP32 firmware has the web API.
 
+use std::rc::Rc;
+
 use penkaku_core::profile::Firmware;
 use penkaku_device::esp3d::Board;
 use penkaku_output as gcode;
@@ -40,14 +42,37 @@ impl PenKakuApp {
         window.open_dialog(cx, move |d, _w, cx| {
             let muted = cx.theme().muted_foreground;
             let (ip, program, name) = (ip.clone(), program.clone(), name.clone());
+            let (name_ui, ip_ui) = (name.clone(), ip.clone());
+            let submit: crate::SubmitFn = Rc::new(move |w, cx| {
+                let addr = ip.read(cx).value().trim().to_string();
+                if addr.is_empty() {
+                    w.push_notification(Notification::warning("请输入控制板 IP"), cx);
+                    return false;
+                }
+                let st = cx.global_mut::<AppState>();
+                st.settings.device.last_ip = Some(addr.clone());
+                st.save_settings();
+                let (program, name) = (program.clone(), name.clone());
+                let task = cx.background_executor().spawn(async move { Board::new(&addr).and_then(|b| b.upload_and_run(&name, &program)) });
+                w.spawn(cx, async move |cx| {
+                    let msg = match task.await {
+                        Ok(()) => Notification::success("已上传，控制板开始书写"),
+                        Err(e) => Notification::error(format!("上传SD卡失败：{e}")),
+                    };
+                    let _ = cx.update(|w, cx| w.push_notification(msg, cx));
+                })
+                .detach();
+                true
+            });
+            let submit_btn = submit.clone();
             d.title("上传SD卡书写")
                 .w(px(380.))
                 .child(
                     v_flex()
                         .gap_2()
-                        .child(h_flex().gap_2().child(div().text_sm().child("控制板 IP")).child(div().flex_1().child(Input::new(&ip).small())))
+                        .child(h_flex().gap_2().child(div().text_sm().child("控制板 IP")).child(div().flex_1().child(Input::new(&ip_ui).small())))
                         .child(div().text_sm().child(format!("是否立即开始书写页面：{page_no}")))
-                        .child(div().text_xs().text_color(muted).child(format!("文件保存为 {}/{name}，请先确认笔尖在书写原点。", penkaku_device::esp3d::TASK_DIR))),
+                        .child(div().text_xs().text_color(muted).child(format!("文件保存为 {}/{name_ui}，请先确认笔尖在书写原点。", penkaku_device::esp3d::TASK_DIR))),
                 )
                 .footer(
                     h_flex()
@@ -55,27 +80,12 @@ impl PenKakuApp {
                         .justify_end()
                         .child(Button::new("sd-cancel").label("取消").on_click(|_: &ClickEvent, w, cx| w.close_dialog(cx)))
                         .child(Button::new("sd-ok").primary().label("上传并书写").on_click(move |_: &ClickEvent, w, cx| {
-                            let addr = ip.read(cx).value().trim().to_string();
-                            if addr.is_empty() {
-                                w.push_notification(Notification::warning("请输入控制板 IP"), cx);
-                                return;
+                            if submit_btn(w, cx) {
+                                w.close_dialog(cx);
                             }
-                            let st = cx.global_mut::<AppState>();
-                            st.settings.device.last_ip = Some(addr.clone());
-                            st.save_settings();
-                            w.close_dialog(cx);
-                            let (program, name) = (program.clone(), name.clone());
-                            let task = cx.background_executor().spawn(async move { Board::new(&addr).and_then(|b| b.upload_and_run(&name, &program)) });
-                            w.spawn(cx, async move |cx| {
-                                let msg = match task.await {
-                                    Ok(()) => Notification::success("已上传，控制板开始书写"),
-                                    Err(e) => Notification::error(format!("上传SD卡失败：{e}")),
-                                };
-                                let _ = cx.update(|w, cx| w.push_notification(msg, cx));
-                            })
-                            .detach();
                         })),
                 )
+                .on_ok(move |_, w, cx| submit(w, cx))
         });
     }
 }

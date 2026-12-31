@@ -38,7 +38,8 @@ impl PenKakuApp {
             Ok(b) => b,
             Err(m) => return window.push_notification(Notification::warning(m), cx),
         };
-        let rx = cx.prompt_for_new_path(&file_ops::documents_dir(), Some("文档.pdf"));
+        let suggested = self.doc_name.as_deref().filter(|s| !s.trim().is_empty()).map_or_else(|| "文档.pdf".to_string(), |n| format!("{n}.pdf"));
+        let rx = cx.prompt_for_new_path(&file_ops::documents_dir(), Some(&suggested));
         cx.spawn_in(window, async move |_this, cx| {
             let Ok(Ok(Some(mut path))) = rx.await else { return };
             if path.extension().is_none() {

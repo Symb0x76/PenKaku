@@ -2,6 +2,8 @@
 //! the changed rows, each acknowledged, then reads `$$` back; 恢复默认 sends `$RST=*` after the
 //! user types 恢复. Everything is disabled while a job runs (the device actor is busy then).
 
+use std::rc::Rc;
+
 use penkaku_device::device::Command;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -144,12 +146,22 @@ impl FirmwareView {
         let typed = cx.new(|cx| InputState::new(window, cx).placeholder("恢复"));
         window.open_dialog(cx, move |d, _w, _cx| {
             let (device, typed) = (device.clone(), typed.clone());
+            let typed_ui = typed.clone();
+            let confirm: crate::SubmitFn = Rc::new(move |w, cx| {
+                if typed.read(cx).value().trim() != "恢复" {
+                    w.push_notification(Notification::warning("请输入「恢复」以确认"), cx);
+                    return false;
+                }
+                device.read(cx).send(Command::ResetSettings);
+                true
+            });
+            let click_confirm = confirm.clone();
             d.title("恢复默认值").w(px(380.)).child(
                 v_flex()
                     .gap_2()
                     .child("将把控制板的全部 Grbl 参数恢复为固件默认值（$RST=*），当前设置（行程、速度、步数等）都会丢失。")
                     .child("确认请输入「恢复」：")
-                    .child(Input::new(&typed).small()),
+                    .child(Input::new(&typed_ui).small()),
             )
             .footer(
                 h_flex()
@@ -157,14 +169,12 @@ impl FirmwareView {
                     .justify_end()
                     .child(Button::new("rst-cancel").label("取消").on_click(|_: &ClickEvent, w, cx| w.close_dialog(cx)))
                     .child(Button::new("rst-ok").danger().label("恢复默认").on_click(move |_: &ClickEvent, w, cx| {
-                        if typed.read(cx).value().trim() != "恢复" {
-                            w.push_notification(Notification::warning("请输入「恢复」以确认"), cx);
-                            return;
+                        if click_confirm(w, cx) {
+                            w.close_dialog(cx);
                         }
-                        device.read(cx).send(Command::ResetSettings);
-                        w.close_dialog(cx);
                     })),
             )
+            .on_ok(move |_, w, cx| confirm(w, cx))
         });
     }
 }
@@ -214,7 +224,7 @@ pub fn open(device: Entity<DevicePanel>, window: &mut Window, cx: &mut App) {
         device.read(cx).send(Command::QueryMachine);
     }
     let view = cx.new(|cx| FirmwareView::new(device, window, cx));
-    window.open_dialog(cx, move |d, _w, _cx| d.title("固件参数").w(px(640.)).child(view.clone()));
+    window.open_dialog(cx, move |d, _w, _cx| d.title("固件参数").w(px(640.)).child(view.clone()).on_ok(|_, _, _| false));
 }
 
 #[cfg(test)]

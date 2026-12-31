@@ -218,7 +218,7 @@ impl PenKakuApp {
                     .into_any_element(),
                 small("text-clean", "文本清理", IconName::RemoveFormatting)
                     .dropdown_caret(true)
-                    .tooltip("按手写习惯整理文字：空格、标点、箭头（有选中时只处理选中部分）")
+                    .tooltip("按手写习惯整理文字：首行空行、统一正文、空格、标点、箭头（统一正文作用于全文；其余有选中时只处理选中部分）")
                     .dropdown_menu(move |m, _w, _cx| {
                         // Each item runs one clean-up on the document and reports the count.
                         let item = |label: &'static str, f: fn(&mut penkaku_doc::EditDoc) -> usize, msg: fn(usize) -> String| {
@@ -231,14 +231,32 @@ impl PenKakuApp {
                         let replaced = |n: usize| if n == 0 { "没有需要替换的符号".to_string() } else { format!("已替换 {n} 处") };
                         let (d_all, d_arrow) = (doc.clone(), doc.clone());
                         let removed = |n: usize| if n == 0 { "没有需要清理的内容".to_string() } else { format!("已清理 {n} 处") };
+                        let body_msg = |n: usize| if n == 0 { "全文已是正文".to_string() } else { format!("已统一 {n} 个字为正文") };
+                        let (d_tbl, d_blank) = (doc.clone(), doc.clone());
                         m.item(PopupMenuItem::new("全选").on_click(editor_action(doc.clone(), Box::new(doc_view::SelectAll))))
                             .separator()
                             .item(item("清理 Markdown 标记（# ** > --- 链接、emoji）", |d| d.clean_markdown(), removed))
                             .item(item("去句末句号（解题 / 手写模式，删段末的 。）", |d| d.drop_final_periods(), removed))
+                            .item(PopupMenuItem::new("表格挤行（新行溢出 ≤2 字可缩字；其余保持原字号均衡两行）").on_click(move |_, w, cx| {
+                                let (shrunk, balanced) = d_tbl.update(cx, |d, cx| d.squeeze_table_cells(cx));
+                                let msg = match (shrunk, balanced) {
+                                    (0, 0) => "没有需要挤行的表格单元格".to_string(),
+                                    (n, 0) => format!("已压缩 {n} 个表格单元格"),
+                                    (0, n) => format!("已均衡 {n} 个表格单元格换行"),
+                                    (s, b) => format!("已压缩 {s} 个、均衡 {b} 个表格单元格换行"),
+                                };
+                                w.push_notification(gpui_kit::component::notification::Notification::info(msg), cx);
+                            }))
                             .separator()
                             .item(PopupMenuItem::new("一键按手写整理（下面全部）").on_click(move |_, w, cx| clean_with_arrows(d_all.clone(), true, w, cx)))
                             .separator()
-                            .item(PopupMenuItem::new("箭头写成一笔（-> 改成 →）").on_click(move |_, w, cx| clean_with_arrows(d_arrow.clone(), false, w, cx)))
+                            .item(PopupMenuItem::new("消除首行空行（删掉正文和每页开头的空行）").on_click(move |_, w, cx| {
+                                let n = d_blank.update(cx, |d, cx| d.remove_leading_blank_lines(cx));
+                                let msg = if n == 0 { "没有首行空行".to_string() } else { format!("已消除 {n} 个首行空行") };
+                                w.push_notification(gpui_kit::component::notification::Notification::info(msg), cx);
+                            }))
+                            .item(item("将全文统一为正文（清除字体、字号、标题等格式）", |d| d.unify_body_text(), body_msg))
+                            .item(PopupMenuItem::new("箭头写成一笔（-> 改成 →，多横杠改成长箭头）").on_click(move |_, w, cx| clean_with_arrows(d_arrow.clone(), false, w, cx)))
                             .item(item("标点改半角（，；：！？（） 改成 ,;:!?()）", |d| d.halve_punct(), replaced))
                             .item(item("消除符号两侧空格（-> = + < > 等）", |d| d.remove_operator_spaces(), done))
                             .item(item("消除中英空格（中文与英文、数字之间）", |d| d.remove_cjk_latin_spaces(), done))
@@ -371,7 +389,7 @@ impl PenKakuApp {
 fn clean_with_arrows(doc: Entity<DocView>, all: bool, window: &mut Window, cx: &mut App) {
     use gpui_kit::component::notification::Notification;
     let run = move |doc: &Entity<DocView>, convert: bool, w: &mut Window, cx: &mut App| {
-        let n = doc.update(cx, |d, cx| d.clean(|e| if all { e.clean_for_handwriting(convert) } else if convert { e.join_arrows() } else { 0 }, cx));
+        let n = doc.update(cx, |d, cx| if all { d.clean_handwriting(convert, cx) } else if convert { d.clean(|e| e.join_arrows(), cx) } else { 0 });
         let msg = match (n, all) {
             (0, true) => "已经符合手写习惯，没有改动".to_string(),
             (0, false) => "没有需要替换的箭头".to_string(),
@@ -410,5 +428,12 @@ fn clean_with_arrows(doc: Entity<DocView>, all: bool, window: &mut Window, cx: &
                     run(&yes, true, w, cx);
                 })),
         )
+        .on_ok({
+            let doc_ok = doc.clone();
+            move |_, w, cx| {
+                run(&doc_ok, true, w, cx);
+                true
+            }
+        })
     });
 }

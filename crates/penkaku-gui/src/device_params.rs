@@ -44,8 +44,10 @@ pub struct DeviceParams {
     custom_up: Entity<InputState>,
     custom_down: Entity<InputState>,
     pub machine: Option<MachineSettings>,
-    /// Mirrors the device pane's connection (enables the $$ refresh).
+    /// Mirrors the device pane's connection (enables the $$ refresh and pen tests).
     pub connected: bool,
+    /// Mirrors the device pane's running job (blocks pen tests and $$ refresh mid-job).
+    pub busy: bool,
     /// The profile the form last showed / wrote; anything else in the settings is an outside
     /// change (import, another view) and reloads the form.
     shown: DeviceProfile,
@@ -81,7 +83,7 @@ impl DeviceParams {
             }));
             nums.push((f, st));
         }
-        let mut this = Self { handle, name, nums, custom_up, custom_down, machine: None, connected: false, shown: DeviceProfile::default(), loading: false, _subs: subs };
+        let mut this = Self { handle, name, nums, custom_up, custom_down, machine: None, connected: false, busy: false, shown: DeviceProfile::default(), loading: false, _subs: subs };
         this._subs.push(cx.observe_global_in::<AppState>(window, |this, window, cx| {
             let p = &cx.global::<AppState>().settings.device.profile;
             if *p != this.shown {
@@ -91,6 +93,13 @@ impl DeviceParams {
         }));
         this.load(window, cx);
         this
+    }
+
+    pub fn set_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
+        if self.busy != busy {
+            self.busy = busy;
+            cx.notify();
+        }
     }
 
     fn input(&self, f: F) -> Entity<InputState> {
@@ -230,7 +239,7 @@ impl DeviceParams {
                     view.update(cx, |v, cx| v.adopt(p.clone(), w, cx));
                 })
             });
-            d.title("选择要导入的设备").w(px(380.)).child(v_flex().gap_2().children(rows))
+            d.title("选择要导入的设备").w(px(380.)).child(v_flex().gap_2().children(rows)).on_ok(|_, _, _| false)
         });
     }
 
@@ -462,6 +471,13 @@ impl DeviceParams {
                     .child(row("落笔指令", Input::new(&self.custom_down).small().into_any_element()))
             })
             .child(div().text_xs().text_color(muted).child(format!("抬笔：{}　落笔：{}", p.pen_up_cmd(), p.pen_down_cmd())))
+            .when(p.device_type == DeviceType::StepperPenUp, |el| {
+                let cal = match &p.depth_calibration {
+                    Some(c) => format!("已启用 {}×{} 网格（{}）", c.xs.len(), c.ys.len(), p.depth_calibration_file.as_ref().map(|f| f.display().to_string()).unwrap_or_default()),
+                    None => "未启用".into(),
+                };
+                el.child(div().text_xs().text_color(muted).child(format!("落笔深度校准：{cal}；换笔后重做「落笔校准」即可，网格无需重做。")))
+            })
             .child(row("书写优化", self.route_menu(&p, cx)))
             .when(p.device_type == DeviceType::StepperPenUp, |el| el.child(row("笔锋(实验)", self.taper_menu(&p, cx))))
             .child(row("路径规划", plan_el))
@@ -492,8 +508,16 @@ impl DeviceParams {
                     .pt_2()
                     .gap_2()
                     .flex_wrap()
-                    .child(Button::new("p-down").small().label("测试落笔").on_click(cx.listener(|v, _: &ClickEvent, _w, _cx| v.handle.send(Command::Pen(Pen::Down)))))
-                    .child(Button::new("p-up").small().label("测试抬笔").on_click(cx.listener(|v, _: &ClickEvent, _w, _cx| v.handle.send(Command::Pen(Pen::Up)))))
+                    .child({
+                        let can_test = self.connected && !self.busy;
+                        let tip = if !self.connected { "请先连接设备" } else if self.busy { "书写任务进行中" } else { "测试落笔：把笔放下" };
+                        Button::new("p-down").small().label("测试落笔").disabled(!can_test).tooltip(tip).on_click(cx.listener(|v, _: &ClickEvent, _w, _cx| v.handle.send(Command::Pen(Pen::Down))))
+                    })
+                    .child({
+                        let can_test = self.connected && !self.busy;
+                        let tip = if !self.connected { "请先连接设备" } else if self.busy { "书写任务进行中" } else { "测试抬笔：把笔抬起" };
+                        Button::new("p-up").small().label("测试抬笔").disabled(!can_test).tooltip(tip).on_click(cx.listener(|v, _: &ClickEvent, _w, _cx| v.handle.send(Command::Pen(Pen::Up))))
+                    })
                     .child({
                         let this = cx.entity();
                         Button::new("p-import")
@@ -553,8 +577,8 @@ impl DeviceParams {
                             .xsmall()
                             .ghost()
                             .icon(Icon::new(IconName::RefreshCw))
-                            .disabled(!connected)
-                            .tooltip("重新读取 $$")
+                            .disabled(!connected || self.busy)
+                            .tooltip(if !connected { "请先连接设备" } else if self.busy { "书写任务进行中" } else { "重新读取 $$" })
                             .on_click(cx.listener(|v, _: &ClickEvent, _w, _cx| v.handle.send(Command::QueryMachine))),
                     ),
             )

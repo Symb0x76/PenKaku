@@ -3,6 +3,7 @@
 //! in. 文件 › 导出 offers it again any time.
 
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -24,6 +25,8 @@ pub fn offer_sheet(view: Entity<DocView>, source: Option<PathBuf>, window: &mut 
     }
     window.open_dialog(cx, move |d, _w, _cx| {
         let (v, src) = (view.clone(), source.clone());
+        let make: crate::ActionFn = Rc::new(move |w, cx| export_sheet(v.clone(), src.as_deref(), w, cx));
+        let make_btn = make.clone();
         d.title(format!("检测到 {n} 张图片"))
             .w(px(420.))
             .child(div().text_sm().child("已在报告中按图片尺寸预留位置，写字机会在每个空位的左上角写上「图k」。\n\n可以生成图片文档（PDF，A4）：图片按预留位置的大小紧凑排好，带编号和裁剪线，打印后剪下贴进对应的空位。"))
@@ -34,9 +37,14 @@ pub fn offer_sheet(view: Entity<DocView>, source: Option<PathBuf>, window: &mut 
                     .child(Button::new("pic-later").small().label("以后再说").on_click(|_: &ClickEvent, w, cx| w.close_dialog(cx)))
                     .child(Button::new("pic-make").small().primary().label("生成图片文档…").on_click(move |_: &ClickEvent, w, cx| {
                         w.close_dialog(cx);
-                        export_sheet(v.clone(), src.as_deref(), w, cx);
+                        make_btn(w, cx);
                     })),
             )
+            .on_ok(move |_, w, cx| {
+                w.close_dialog(cx);
+                make(w, cx);
+                false
+            })
     });
 }
 

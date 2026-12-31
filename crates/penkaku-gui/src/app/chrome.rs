@@ -22,7 +22,11 @@ pub(crate) enum PaneMode {
 impl PenKakuApp {
     /// Document name shown in the title bar and the taskbar (Word: "文档1 - Word").
     pub(super) fn doc_title(&self) -> String {
-        let name = self.file.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "文档1".into());
+        let name = self
+            .doc_name
+            .clone()
+            .or_else(|| self.file.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "文档1".into());
         format!("{name} - PenKaku")
     }
 

@@ -74,6 +74,13 @@ fn inline_table_draws_its_frame_and_puts_cells_in_place() {
     let frame = tagged(&doc, 2);
     assert_eq!(frame.len(), 6);
     assert!(frame.iter().all(|s| s.len() == 2));
+    let tf = doc.table_frames.first().expect("one inline table frame group");
+    assert_eq!((tf.page, tf.anchor, tf.lines.len()), (0, 2, 6));
+    for line in &tf.lines {
+        let stroke = &doc.pages[0].strokes[line.stroke];
+        assert_eq!(doc.pages[0].stroke_chars[line.stroke], 2);
+        assert_eq!((stroke.first(), stroke.last()), (Some(&line.a), Some(&line.b)));
+    }
     // The table starts on the second line (10 mm down); rows are one line (10 mm) tall.
     let (top, bottom) = frame.iter().fold((f32::MAX, f32::MIN), |(a, b), s| (a.min(y_span(s).0), b.max(y_span(s).1)));
     assert_eq!((top, bottom), (10.0, 30.0));
@@ -97,6 +104,93 @@ fn inline_table_draws_its_frame_and_puts_cells_in_place() {
     for w in doc.lines.windows(2) {
         assert!(w[0].start <= w[1].start, "lines in text order: {:?}", doc.lines);
     }
+}
+
+#[test]
+fn inline_table_styled_smaller_runs_stay_inside_their_rows() {
+    // Page default is 175 (35 pt) but the chars are 60% of it. Padding, wrapping and baseline
+    // must follow the actual run size, not the page default em.
+    let t = format!("{OBJECT}XXXX{TABLE_END}");
+    let chars: Vec<char> = t.chars().collect();
+    let ids: Vec<u64> = (0..chars.len() as u64).collect();
+    let styles: Vec<Option<CharStyle>> = vec![Some(CharStyle { scale: 0.6, ..Default::default() }); chars.len()];
+    let table = Block::Table { cols: vec![20.0], borders: Some(false) };
+    let bl: Vec<Option<&Block>> = chars.iter().enumerate().map(|(k, _)| (k == 0).then_some(&table)).collect();
+    let p = PageParams {
+        mm_per_unit: 1.75,
+        line_height: 10.25,
+        page: Some(PageBox { width: 100.0, height: 200.0 }),
+        ..Default::default()
+    };
+    let doc = layout_flow(&Flow { chars: &chars, ids: &ids, styles: &styles, blocks: &bl, ..Default::default() }, &x_font(), &p);
+    // One row, one line: the glyphs must fit within the 10.25 mm row.
+    let (top, bottom) = doc.pages[0]
+        .strokes
+        .iter()
+        .zip(&doc.pages[0].stroke_chars)
+        .filter(|(_, c)| **c == 1)
+        .flat_map(|(s, _)| s.iter())
+        .fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(-p.1), b.max(-p.1)));
+    assert!(top >= -1e-3 && bottom <= 10.25 + 1e-3, "glyph {top}..{bottom} outside the row");
+}
+
+#[test]
+fn adjust_table_cells_shrinks_only_when_the_row_fits_and_balances_otherwise() {
+    let b = CELL_BREAK;
+    let t = format!("{OBJECT}XXXX{b}XXXXXXXX{b}XXXX{b}XXX{b}XXXXX{b}XXXXXXXX{TABLE_END}");
+    let chars: Vec<char> = t.chars().collect();
+    let ids: Vec<u64> = (0..chars.len() as u64).collect();
+    let table = Block::Table { cols: vec![20.0, 20.0], borders: None };
+    let blocks: Vec<Option<&Block>> = chars.iter().enumerate().map(|(k, _)| (k == 0).then_some(&table)).collect();
+    let p = PageParams { page: Some(PageBox { width: 100.0, height: 200.0 }), ..Default::default() };
+    let flow = Flow { chars: &chars, ids: &ids, blocks: &blocks, ..Default::default() };
+    let fixes = adjust_table_cells(&flow, &x_font(), &p, 0..chars.len());
+    // Row 1: XXXX would shrink (3+1), but XXXXXXXX cannot (3 lines): instead balance XXXX -> XX|XX.
+    // Row 2: XXXX + one-line XXX: all wrapped cells fit, so XXXX is shrunk to one line.
+    // Row 3: XXXXX (3+2 already balanced) + XXXXXXXX blocked: leave as is.
+    assert_eq!(fixes.len(), 2);
+    assert!(matches!(fixes[0], TableCellFix::Balance { at: 3 }), "{fixes:?}");
+    match &fixes[1] {
+        TableCellFix::Shrink { range, factor } => {
+            assert_eq!(range, &(15..19));
+            assert!(*factor >= 0.49 && *factor < 1.0);
+        }
+        other => panic!("expected shrink, got {other:?}"),
+    }
+    // Selection: only a selected candidate may change; the row condition still counts every cell.
+    let one = adjust_table_cells(&flow, &x_font(), &p, 1..5);
+    assert_eq!(one.len(), 1);
+    assert!(matches!(one[0], TableCellFix::Balance { at: 3 }), "{one:?}");
+    let two = adjust_table_cells(&flow, &x_font(), &p, 15..19);
+    assert_eq!(two.len(), 1);
+    assert!(matches!(&two[0], TableCellFix::Shrink { range, .. } if range == &(15..19)), "{two:?}");
+    // A cell with an explicit newline is left alone (and blocks shrinking of its row).
+    let t = format!("{OBJECT}X\nXX{TABLE_END}");
+    let chars: Vec<char> = t.chars().collect();
+    let ids: Vec<u64> = (0..chars.len() as u64).collect();
+    let blocks: Vec<Option<&Block>> = chars.iter().enumerate().map(|(k, _)| (k == 0).then_some(&table)).collect();
+    let flow = Flow { chars: &chars, ids: &ids, blocks: &blocks, ..Default::default() };
+    assert!(adjust_table_cells(&flow, &x_font(), &p, 0..chars.len()).is_empty());
+}
+
+#[test]
+fn adjust_table_cells_balances_ascii_word_wrap_orphan_at_its_original_size() {
+    // X advance 5, _ advance 2; column 20 → 15.8 mm writable. `X_XXXX` naturally wraps into
+    // `X_` / `XXX` / `X` (3 lines) because the alphanumeric run moves down whole, but it fits
+    // `X_X` / `XXX` (2 lines) at the same size: insert one break before char 4.
+    fn word_font() -> Font {
+        let glyph = |advance| Glyph { advance, strokes: vec![vec![(0.0, 0.0), (0.0, 0.0)]] };
+        Font { glyphs: HashMap::from([('X', glyph(5.0)), ('_', glyph(2.0))]) }
+    }
+    let t = format!("{OBJECT}X_XXXX{TABLE_END}");
+    let chars: Vec<char> = t.chars().collect();
+    let ids: Vec<u64> = (0..chars.len() as u64).collect();
+    let table = Block::Table { cols: vec![20.0], borders: None };
+    let blocks: Vec<Option<&Block>> = chars.iter().enumerate().map(|(k, _)| (k == 0).then_some(&table)).collect();
+    let p = PageParams { page: Some(PageBox { width: 100.0, height: 200.0 }), ..Default::default() };
+    let flow = Flow { chars: &chars, ids: &ids, blocks: &blocks, ..Default::default() };
+    assert_eq!(adjust_table_cells(&flow, &word_font(), &p, 0..chars.len()), vec![TableCellFix::Balance { at: 4 }]);
+    assert!(adjust_table_cells(&flow, &word_font(), &p, 0..1).is_empty());
 }
 
 #[test]

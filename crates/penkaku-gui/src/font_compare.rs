@@ -172,7 +172,7 @@ impl Render for CompareView {
 /// `sample` the text to write (the document's first line), or a built-in one.
 pub fn open(fonts: Vec<(i64, String)>, want: Vec<i64>, sample: Option<String>, window: &mut Window, cx: &mut App) {
     let view = cx.new(|cx| CompareView::new(fonts, &want, sample, window, cx));
-    window.open_dialog(cx, move |d, _w, _cx| d.title("字体对比").w(px(760.)).child(view.clone()));
+    window.open_dialog(cx, move |d, _w, _cx| d.title("字体对比").w(px(760.)).child(view.clone()).on_ok(|_, _, _| false));
 }
 
 #[cfg(test)]

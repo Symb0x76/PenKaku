@@ -51,6 +51,8 @@ enum Drag {
 
 /// How near (mm) a click must be to a table line to drag it.
 const GRAB_MM: f32 = 1.2;
+/// Filled-cell mark on the white paper (dark amber in both themes).
+const MARK_COLOUR: Hsla = Hsla { h: 38.0 / 360.0, s: 0.90, l: 0.42, a: 1.0 };
 /// Where 插入表格 puts a new table's left edge (mm).
 const TABLE_LEFT: f32 = 10.0;
 
@@ -212,7 +214,7 @@ impl TemplatesView {
     /// The paper with the current page's tables, cells, rows and selection.
     pub(super) fn table_canvas(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let (accent, line, faint, mark) = (theme.primary, gpui_kit::black().opacity(0.75), theme.border, theme.warning);
+        let (accent, line, faint, mark) = (theme.primary, gpui_kit::black().opacity(0.75), theme.border, MARK_COLOUR);
         let t = self.draft.clone();
         let (page, sel, geom) = (self.tbl.page, self.tbl.sel.clone(), self.tbl.geom.clone());
         let bg = self.background(cx);
@@ -425,6 +427,17 @@ impl TemplatesView {
             let theme = cx.theme();
             let (muted, accent, border) = (theme.muted_foreground, theme.primary, theme.border);
             let (rows, cols, width, auto, remember, view, insert) = (rows.clone(), cols.clone(), width.clone(), auto.clone(), remember.clone(), view.clone(), insert.clone());
+            let (rows_s, cols_s, width_s) = (rows.clone(), cols.clone(), width.clone());
+            let (auto_s, remember_s, view_s, insert_s) = (auto.clone(), remember.clone(), view.clone(), insert.clone());
+            let submit: crate::SubmitFn = Rc::new(move |w, cx| {
+                let n = |e: &Entity<InputState>| num(e, cx).map(|v| v.clamp(1.0, 60.0) as u32).unwrap_or(1);
+                let (r, c) = (n(&rows_s), n(&cols_s));
+                let wdt = if auto_s.get() { ColWidth::Auto } else { ColWidth::Fixed(num(&width_s, cx).unwrap_or(20.0).max(2.0)) };
+                let keep = remember_s.get();
+                view_s.update(cx, |v, cx| insert_s(v, r, c, wdt, keep, w, cx));
+                true
+            });
+            let submit_btn = submit.clone();
             // Quick grid: click a square for that many rows × columns (自动列宽).
             let grid = v_flex().gap_0p5().children((0..10u32).map(|r| {
                 h_flex().gap_0p5().children((0..8u32).map(|c| {
@@ -468,14 +481,12 @@ impl TemplatesView {
                 )
                 .footer(h_flex().justify_end().gap_2().child(Button::new("t-cancel").label("取消").on_click(|_: &ClickEvent, w, cx| w.close_dialog(cx))).child(
                     Button::new("t-ok").primary().label("插入").on_click(move |_: &ClickEvent, w, cx| {
-                        let n = |e: &Entity<InputState>| num(e, cx).map(|v| v.clamp(1.0, 60.0) as u32).unwrap_or(1);
-                        let (r, c) = (n(&rows), n(&cols));
-                        let wdt = if auto.get() { ColWidth::Auto } else { ColWidth::Fixed(num(&width, cx).unwrap_or(20.0).max(2.0)) };
-                        let keep = remember.get();
-                        view.update(cx, |v, cx| insert(v, r, c, wdt, keep, w, cx));
-                        w.close_dialog(cx);
+                        if submit_btn(w, cx) {
+                            w.close_dialog(cx);
+                        }
                     }),
                 ))
+                .on_ok(move |_, w, cx| submit(w, cx))
         });
     }
 
@@ -488,6 +499,30 @@ impl TemplatesView {
         window.open_dialog(cx, move |d, _w, cx| {
             let muted = cx.theme().muted_foreground;
             let (w, h, x, y, locked, view) = (w.clone(), h.clone(), x.clone(), y.clone(), locked.clone(), view.clone());
+            let (w_s, h_s, x_s, y_s, locked_s, view_s) = (w.clone(), h.clone(), x.clone(), y.clone(), locked.clone(), view.clone());
+            let submit: crate::SubmitFn = Rc::new(move |_w, cx| {
+                let (nw, nh, nx, ny) = (num(&w_s, cx), num(&h_s, cx), num(&x_s, cx), num(&y_s, cx));
+                let lock = locked_s.get();
+                view_s.update(cx, |v, cx| {
+                    v.edit_tt(cx, |tt| {
+                        let t = &mut tt.pages[page].tables[ti];
+                        // Width / height scale the columns / rows in proportion.
+                        if let Some(nw) = nw.filter(|v| *v >= 2.0) {
+                            let k = nw / t.width();
+                            t.cols.iter_mut().for_each(|c| *c *= k);
+                        }
+                        if let Some(nh) = nh.filter(|v| *v >= 2.0) {
+                            let k = nh / t.height();
+                            t.rows.iter_mut().for_each(|r| *r *= k);
+                        }
+                        t.x = nx.unwrap_or(t.x).max(0.0);
+                        t.y = ny.unwrap_or(t.y).max(0.0);
+                        t.locked = lock;
+                    })
+                });
+                true
+            });
+            let submit_btn = submit.clone();
             let lk = locked.clone();
             d.title("表格位置与尺寸(mm)")
                 .w(px(360.))
@@ -504,27 +539,11 @@ impl TemplatesView {
                         })),
                 )
                 .footer(h_flex().justify_end().child(Button::new("tp-ok").primary().label("确定").on_click(move |_: &ClickEvent, win, cx| {
-                    let (nw, nh, nx, ny) = (num(&w, cx), num(&h, cx), num(&x, cx), num(&y, cx));
-                    let lock = locked.get();
-                    view.update(cx, |v, cx| {
-                        v.edit_tt(cx, |tt| {
-                            let t = &mut tt.pages[page].tables[ti];
-                            // Width / height scale the columns / rows in proportion.
-                            if let Some(nw) = nw.filter(|v| *v >= 2.0) {
-                                let k = nw / t.width();
-                                t.cols.iter_mut().for_each(|c| *c *= k);
-                            }
-                            if let Some(nh) = nh.filter(|v| *v >= 2.0) {
-                                let k = nh / t.height();
-                                t.rows.iter_mut().for_each(|r| *r *= k);
-                            }
-                            t.x = nx.unwrap_or(t.x).max(0.0);
-                            t.y = ny.unwrap_or(t.y).max(0.0);
-                            t.locked = lock;
-                        })
-                    });
-                    win.close_dialog(cx);
+                    if submit_btn(win, cx) {
+                        win.close_dialog(cx);
+                    }
                 })))
+                .on_ok(move |_, w, cx| submit(w, cx))
         });
     }
 
@@ -611,6 +630,39 @@ impl TemplatesView {
                     cx.refresh_windows();
                 })
             };
+            let (rows_s, hint_s, pads_s, size_s, view_s, sel_s) = (rows.clone(), hint.clone(), pads.clone(), size.clone(), view.clone(), sel.clone());
+            let (accept_s, align_s, valign_s, overflow_s) = (accept.clone(), align.clone(), valign.clone(), overflow.clone());
+            let submit: crate::SubmitFn = Rc::new(move |_w, cx| {
+                let rows_v = num(&rows_s, cx).map(|v| v.clamp(1.0, 50.0) as u32);
+                let hint_v = text(&hint_s, cx);
+                let pad: Vec<Option<f32>> = pads_s.iter().map(|p| num(p, cx).map(|v| v.max(0.0))).collect();
+                let size_v = num(&size_s, cx).map(|v| (v / 100.0).clamp(0.1, 3.0));
+                let (acc, al, va, ov) = (accept_s.get(), align_s.get(), valign_s.get(), overflow_s.get());
+                view_s.update(cx, |v, cx| {
+                    v.edit_tt(cx, |tt| {
+                        for &(t, c) in &sel_s {
+                            let cell = &mut tt.pages[page].tables[t].cells[c];
+                            if let Some(r) = rows_v {
+                                cell.rows = r;
+                            }
+                            cell.hint = hint_v.clone();
+                            let p = &mut cell.padding;
+                            (p.0, p.1, p.2, p.3) = (pad[0].unwrap_or(p.0), pad[1].unwrap_or(p.1), pad[2].unwrap_or(p.2), pad[3].unwrap_or(p.3));
+                            cell.size = size_v.unwrap_or(cell.size);
+                            cell.accept_import = acc;
+                            cell.align = [Align::Left, Align::Center, Align::Right][al];
+                            cell.valign = [VAlign::Top, VAlign::Middle, VAlign::Bottom][va];
+                            cell.overflow = match ov {
+                                0 => Overflow::default(),
+                                1 => Overflow::AddRows { max: cell.rows.max(1) * 4 },
+                                _ => Overflow::Clip,
+                            };
+                        }
+                    })
+                });
+                true
+            });
+            let submit_btn = submit.clone();
             let acc = accept.clone();
             d.title("表格单元格属性")
                 .w(px(460.))
@@ -633,36 +685,11 @@ impl TemplatesView {
                         .child(row("内容溢出", radio("ca-over", ["缩放字符", "增加行数", "忽略"], overflow.clone()), muted)),
                 )
                 .footer(h_flex().justify_end().child(Button::new("ca-ok").primary().label("确定").on_click(move |_: &ClickEvent, w, cx| {
-                    let rows_v = num(&rows, cx).map(|v| v.clamp(1.0, 50.0) as u32);
-                    let hint_v = text(&hint, cx);
-                    let pad: Vec<Option<f32>> = pads.iter().map(|p| num(p, cx).map(|v| v.max(0.0))).collect();
-                    let size_v = num(&size, cx).map(|v| (v / 100.0).clamp(0.1, 3.0));
-                    let (acc, al, va, ov) = (accept.get(), align.get(), valign.get(), overflow.get());
-                    let sel = sel.clone();
-                    view.update(cx, |v, cx| {
-                        v.edit_tt(cx, |tt| {
-                            for &(t, c) in &sel {
-                                let cell = &mut tt.pages[page].tables[t].cells[c];
-                                if let Some(r) = rows_v {
-                                    cell.rows = r;
-                                }
-                                cell.hint = hint_v.clone();
-                                let p = &mut cell.padding;
-                                (p.0, p.1, p.2, p.3) = (pad[0].unwrap_or(p.0), pad[1].unwrap_or(p.1), pad[2].unwrap_or(p.2), pad[3].unwrap_or(p.3));
-                                cell.size = size_v.unwrap_or(cell.size);
-                                cell.accept_import = acc;
-                                cell.align = [Align::Left, Align::Center, Align::Right][al];
-                                cell.valign = [VAlign::Top, VAlign::Middle, VAlign::Bottom][va];
-                                cell.overflow = match ov {
-                                    0 => Overflow::default(),
-                                    1 => Overflow::AddRows { max: cell.rows.max(1) * 4 },
-                                    _ => Overflow::Clip,
-                                };
-                            }
-                        })
-                    });
-                    w.close_dialog(cx);
+                    if submit_btn(w, cx) {
+                        w.close_dialog(cx);
+                    }
                 })))
+                .on_ok(move |_, w, cx| submit(w, cx))
         });
     }
 
@@ -696,6 +723,29 @@ impl TemplatesView {
             let (mode, sub, view) = (mode.clone(), sub.clone(), view.clone());
             let (fixed, min_i, max_i, dec_i, choices, row_i, col_i) = (fixed.clone(), min_i.clone(), max_i.clone(), dec_i.clone(), choices.clone(), row_i.clone(), col_i.clone());
             let (m_set, s_set) = (mode.clone(), sub.clone());
+            let (fixed_s, min_i_s, max_i_s, dec_i_s) = (fixed.clone(), min_i.clone(), max_i.clone(), dec_i.clone());
+            let (choices_s, row_i_s, col_i_s) = (choices.clone(), row_i.clone(), col_i.clone());
+            let (mode_s, sub_s, view_s) = (mode.clone(), sub.clone(), view.clone());
+            let submit: crate::SubmitFn = Rc::new(move |w, cx| {
+                let ds = match (mode_s.get(), sub_s.get()) {
+                    (0, _) => DataSource::None,
+                    (1, _) => DataSource::Fixed { value: text(&fixed_s, cx) },
+                    (2, 0) => DataSource::RandomNumber {
+                        min: num(&min_i_s, cx).unwrap_or(0.0) as f64,
+                        max: num(&max_i_s, cx).unwrap_or(0.0) as f64,
+                        decimals: num(&dec_i_s, cx).map_or(0, |v| v.clamp(0.0, 6.0) as u32),
+                    },
+                    (2, _) => DataSource::RandomChoice { choices: choices_s.read(cx).value().lines().map(str::to_string).collect() },
+                    _ => DataSource::FromImport { row: num(&row_i_s, cx).map_or(1, |v| v.max(1.0) as u32), col: num(&col_i_s, cx).map_or(1, |v| v.max(1.0) as u32) },
+                };
+                if let Err(e) = ds.check() {
+                    w.push_notification(Notification::warning(e), cx);
+                    return false;
+                }
+                view_s.update(cx, |v, cx| v.edit_tt(cx, |tt| tt.pages[page].tables[t0].cells[c0].data = ds));
+                true
+            });
+            let submit_btn = submit.clone();
             let page_body: AnyElement = match mode.get() {
                 0 => div().text_sm().text_color(muted).child("无数据源模式，数据需要导入或者输入").into_any_element(),
                 1 => row("默认值：", Input::new(&fixed).small(), muted).into_any_element(),
@@ -741,24 +791,11 @@ impl TemplatesView {
                         .child(page_body),
                 )
                 .footer(h_flex().justify_end().child(Button::new("ds-ok").primary().label("保存").on_click(move |_: &ClickEvent, w, cx| {
-                    let ds = match (mode.get(), sub.get()) {
-                        (0, _) => DataSource::None,
-                        (1, _) => DataSource::Fixed { value: text(&fixed, cx) },
-                        (2, 0) => DataSource::RandomNumber {
-                            min: num(&min_i, cx).unwrap_or(0.0) as f64,
-                            max: num(&max_i, cx).unwrap_or(0.0) as f64,
-                            decimals: num(&dec_i, cx).map_or(0, |v| v.clamp(0.0, 6.0) as u32),
-                        },
-                        (2, _) => DataSource::RandomChoice { choices: choices.read(cx).value().lines().map(str::to_string).collect() },
-                        _ => DataSource::FromImport { row: num(&row_i, cx).map_or(1, |v| v.max(1.0) as u32), col: num(&col_i, cx).map_or(1, |v| v.max(1.0) as u32) },
-                    };
-                    if let Err(e) = ds.check() {
-                        w.push_notification(Notification::warning(e), cx);
-                        return;
+                    if submit_btn(w, cx) {
+                        w.close_dialog(cx);
                     }
-                    view.update(cx, |v, cx| v.edit_tt(cx, |tt| tt.pages[page].tables[t0].cells[c0].data = ds));
-                    w.close_dialog(cx);
                 })))
+                .on_ok(move |_, w, cx| submit(w, cx))
         });
     }
 
@@ -770,6 +807,27 @@ impl TemplatesView {
             let muted = cx.theme().muted_foreground;
             let records = view.read(cx).tt().map(|tt| tt.same_type.clone()).unwrap_or_default();
             let (name, view2, sel) = (name.clone(), view.clone(), sel.clone());
+            let (name_a, view_a, sel_a) = (name.clone(), view2.clone(), sel.clone());
+            let add: crate::ActionFn = Rc::new(move |w, cx| {
+                let label = text(&name_a, cx);
+                let cells: Vec<CellRef> = sel_a.iter().map(|&(table, cell)| CellRef { page, table, cell }).collect();
+                let taken = view_a.read(cx).tt().is_some_and(|tt| tt.same_type.iter().flat_map(|s| &s.cells).any(|c| cells.contains(c)));
+                let msg = if cells.len() < 2 {
+                    Some("同型标记至少需要选中两个单元格")
+                } else if taken {
+                    Some("单元格已在其他同型标记中")
+                } else {
+                    None
+                };
+                if let Some(m) = msg {
+                    w.push_notification(Notification::warning(m), cx);
+                    return;
+                }
+                let label = if label.trim().is_empty() { "同型".to_string() } else { label };
+                view_a.update(cx, |v, cx| v.edit_tt(cx, |tt| tt.same_type.push(SameType { name: label, cells })));
+                cx.refresh_windows();
+            });
+            let add_btn = add.clone();
             let list = v_flex().gap_1().children(records.iter().enumerate().map(|(i, r)| {
                 let view = view.clone();
                 h_flex()
@@ -792,25 +850,11 @@ impl TemplatesView {
                         .child(row("同型备注：", Input::new(&name).small(), muted))
                         .child(div().text_xs().text_color(muted).child(format!("把当前选中的 {} 个单元格（第{}页）记为一组。", sel.len(), page + 1))),
                 )
-                .footer(h_flex().justify_end().child(Button::new("st-add").primary().label("添加").on_click(move |_: &ClickEvent, w, cx| {
-                    let label = text(&name, cx);
-                    let cells: Vec<CellRef> = sel.iter().map(|&(table, cell)| CellRef { page, table, cell }).collect();
-                    let taken = view2.read(cx).tt().is_some_and(|tt| tt.same_type.iter().flat_map(|s| &s.cells).any(|c| cells.contains(c)));
-                    let msg = if cells.len() < 2 {
-                        Some("同型标记至少需要选中两个单元格")
-                    } else if taken {
-                        Some("单元格已在其他同型标记中")
-                    } else {
-                        None
-                    };
-                    if let Some(m) = msg {
-                        w.push_notification(Notification::warning(m), cx);
-                        return;
-                    }
-                    let label = if label.trim().is_empty() { "同型".to_string() } else { label };
-                    view2.update(cx, |v, cx| v.edit_tt(cx, |tt| tt.same_type.push(SameType { name: label, cells })));
-                    cx.refresh_windows();
-                })))
+                .footer(h_flex().justify_end().child(Button::new("st-add").primary().label("添加").on_click(move |_: &ClickEvent, w, cx| add_btn(w, cx))))
+                .on_ok(move |_, w, cx| {
+                    add(w, cx);
+                    false
+                })
         });
     }
 
@@ -824,6 +868,22 @@ impl TemplatesView {
         window.open_dialog(cx, move |d, _w, cx| {
             let muted = cx.theme().muted_foreground;
             let (f, view) = (fields.clone(), view.clone());
+            let (f_s, view_s) = (f.clone(), view.clone());
+            let submit: crate::SubmitFn = Rc::new(move |w, cx| {
+                let v: Vec<String> = f_s.iter().map(|e| text(e, cx)).collect();
+                match CellRange::from_fields(&v[0], &v[1], &v[2], &v[3]) {
+                    Ok(r) => {
+                        view_s.update(cx, |v, cx| v.edit_tt(cx, |tt| tt.pages[page].excel_range = Some(r)));
+                        w.push_notification(Notification::success("暂存成功"), cx);
+                        true
+                    }
+                    Err(e) => {
+                        w.push_notification(Notification::warning(e.to_string()), cx);
+                        false
+                    }
+                }
+            });
+            let submit_btn = submit.clone();
             d.title("Excel导入配置")
                 .w(px(380.))
                 .child(
@@ -841,16 +901,11 @@ impl TemplatesView {
                         w.close_dialog(cx);
                     }
                 })).child(Button::new("x-ok").primary().label("暂存").on_click(move |_: &ClickEvent, w, cx| {
-                    let v: Vec<String> = f.iter().map(|e| text(e, cx)).collect();
-                    match CellRange::from_fields(&v[0], &v[1], &v[2], &v[3]) {
-                        Ok(r) => {
-                            view.update(cx, |v, cx| v.edit_tt(cx, |tt| tt.pages[page].excel_range = Some(r)));
-                            w.push_notification(Notification::success("暂存成功"), cx);
-                            w.close_dialog(cx);
-                        }
-                        Err(e) => w.push_notification(Notification::warning(e.to_string()), cx),
+                    if submit_btn(w, cx) {
+                        w.close_dialog(cx);
                     }
                 })))
+                .on_ok(move |_, w, cx| submit(w, cx))
         });
     }
 }

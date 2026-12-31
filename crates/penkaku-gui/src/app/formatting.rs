@@ -19,7 +19,7 @@ fn picker_index(st: &AppState, id: Option<i64>) -> Option<IndexPath> {
 }
 
 impl PenKakuApp {
-    pub(super) fn formatting_subscriptions(&self, window: &mut Window, cx: &mut Context<Self>) -> [Subscription; 4] {
+    pub(super) fn formatting_subscriptions(&self, window: &mut Window, cx: &mut Context<Self>) -> [Subscription; 5] {
         [
             cx.subscribe_in(&self.font_size, window, |this, s, ev: &InputEvent, _w, cx| {
                 if let (InputEvent::Change, Some(v)) = (ev, parse_in(s, cx, 5.0, 1000.0)) {
@@ -33,6 +33,11 @@ impl PenKakuApp {
             cx.subscribe_in(&self.line_height, window, |this, s, ev: &InputEvent, _w, cx| {
                 if let (InputEvent::Change, Some(v)) = (ev, parse_in(s, cx, 1.0, 200.0)) {
                     this.edit_settings(cx, |st| st.settings.page.line_height = v);
+                }
+            }),
+            cx.subscribe_in(&self.char_spacing, window, |this, s, ev: &InputEvent, _w, cx| {
+                if let (InputEvent::Change, Some(v)) = (ev, parse_in(s, cx, 0.0, 20.0)) {
+                    this.edit_settings(cx, |st| st.settings.page.char_spacing = v);
                 }
             }),
             cx.subscribe_in(&self.font_select, window, |this, _s, ev: &SelectEvent<Vec<FontItem>>, window, cx| {
@@ -155,7 +160,7 @@ impl PenKakuApp {
     pub(crate) fn open_fonts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let fonts = self.fonts.clone();
         window.open_dialog(cx, move |dialog, _w, _cx| {
-            dialog.title("字体库").w(px(960.)).child(div().h(px(640.)).child(fonts.clone()))
+            dialog.title("字体库").w(px(960.)).child(div().h(px(640.)).child(fonts.clone())).on_ok(|_, _, _| false)
         });
     }
 
@@ -175,6 +180,7 @@ impl PenKakuApp {
                 .overlay(false)
                 .child(content.clone())
                 .footer(h_flex().justify_end().child(Button::new("style-close").small().label("关闭").on_click(|_: &ClickEvent, w, cx| w.close_dialog(cx))))
+                .on_ok(|_, _, _| false)
         });
     }
 

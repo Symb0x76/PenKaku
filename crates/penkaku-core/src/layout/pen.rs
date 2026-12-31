@@ -207,11 +207,14 @@ impl Pen<'_> {
                 // on average; ChiXie3 adds a per-row spread of ≈ ±0.35 mm we do not model.
                 let band = band.unwrap_or(0.0).min(pitch);
                 let gap = 0.2 * self.em;
+                // Keep the baseline on the rule even when the page's default em is taller than
+                // the row: clamping the top to the row would push smaller styled runs down
+                // below the rule (and out of their selection/caret box).
                 self.text_top = if upper && band > 0.0 {
                     // Upper band: sit on the band's line the same way.
-                    (self.row_top + band - self.em - gap).max(self.row_top)
+                    self.row_top + band - self.em - gap
                 } else {
-                    (self.row_top + pitch - self.em - gap).max(self.row_top + band)
+                    self.row_top + pitch - self.em - gap
                 };
             }
             Ruling::Table { .. } => {
@@ -509,7 +512,11 @@ pub(super) fn draw_char(pen: &mut Pen, font: &(impl Glyphs + ?Sized), jit: &mut 
     if ch.is_whitespace() {
         return;
     }
-    let Some(glyph) = font.glyph(ch, id) else {
+    let p = pen.p;
+    let gap_mm = (if p.style.enabled { (p.style.char_spacing_en.min + p.style.char_spacing_en.max) * 0.5 } else { 0.0 }) + p.char_spacing;
+    let unit = sy * if st.is_plain() { 1.0 } else { st.factor() };
+    let arrow_glyph = t.arrow.and_then(|span| crate::font::spanned_arrow(font, id, span, if unit > 1e-6 { gap_mm / unit } else { 0.0 }));
+    let Some(glyph) = arrow_glyph.as_ref().or_else(|| font.glyph(ch, id)) else {
         if !pen.doc.missing.contains(&ch) {
             pen.doc.missing.push(ch);
         }
@@ -517,7 +524,6 @@ pub(super) fn draw_char(pen: &mut Pen, font: &(impl Glyphs + ?Sized), jit: &mut 
         pen.doc.missing_at.push(pen.doc.boxes.len());
         return;
     };
-    let p = pen.p;
     let (sx, sy, voff) = if st.is_plain() {
         (sx, sy, voff)
     } else {

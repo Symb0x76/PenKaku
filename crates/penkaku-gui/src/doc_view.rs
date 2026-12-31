@@ -28,6 +28,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::notification::Notification;
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 
 use crate::state::AppState;
 
@@ -49,7 +50,37 @@ pub const KEY_CONTEXT: &str = "PenKakuEditor";
 
 mod format;
 mod mini_bar;
+pub(crate) use format::{uniform_explicit_font, uniform_explicit_size};
+#[allow(unused_imports)]
+pub use format::DocViewEvent;
 pub(crate) use mini_bar::SIZES;
+
+/// When every visible char carries an explicit size, the page's default 字号 is unused by all
+/// glyphs. Normalize layout onto the largest actual style factor so changing the default cannot
+/// move existing text, table cells or rules. Returns 1.0 when normalizing does not apply.
+fn explicit_layout_norm(doc: &EditDoc, styles: &[Option<layout::CharStyle>]) -> f32 {
+    let d = doc.document();
+    let mut any_visible = false;
+    let mut all_explicit = true;
+    let mut max_factor = 0.0f32;
+    for (i, &ch) in doc.chars().iter().enumerate() {
+        if matches!(ch, '\n' | layout::OBJECT | layout::TABLE_END | layout::CELL_BREAK) {
+            continue;
+        }
+        any_visible = true;
+        if d.attrs(i).size_pt.is_none() {
+            all_explicit = false;
+            break;
+        }
+        let factor = styles.get(i).copied().flatten().map_or(1.0, |s| s.factor());
+        max_factor = max_factor.max(factor);
+    }
+    if any_visible && all_explicit && max_factor.is_finite() && max_factor > 0.0 && (max_factor - 1.0).abs() > 1e-4 {
+        max_factor
+    } else {
+        1.0
+    }
+}
 
 /// One 字符微调 step (page menu).
 type TuneFn = fn(&mut layout::Tuning);
@@ -211,10 +242,14 @@ pub struct DocView {
     reveal_caret: bool,
     /// 书写原点 marker being dragged: its layout point (mm).
     origin_drag: Option<(f32, f32)>,
+    /// Middle-button drag panning: pointer and scroll offset when the button went down.
+    middle_pan: Option<(Point<Pixels>, Point<Pixels>)>,
     /// 格式刷 armed: the formats to give the next mouse selection, and whether it stays armed.
     painter: Option<(penkaku_doc::model::Attrs, bool)>,
     /// The floating mini toolbar over the selection is shown (see `mini_bar`).
     mini_open: bool,
+    /// Char index currently being written by a running 书写 job (highlighted on the page).
+    writing_highlight: Option<usize>,
     /// What the current layout was computed from, to skip needless relayouts.
     /// What the layout was made from: font set generation, page and style settings, template.
     layout_key: Option<(u64, PageSettings, StyleFile, Option<Template>)>,
@@ -255,8 +290,10 @@ impl DocView {
             caret_visible: true,
             reveal_caret: false,
             origin_drag: None,
+            middle_pan: None,
             painter: None,
             mini_open: false,
+            writing_highlight: None,
             layout_key: None,
             dirty_draft: false,
             _tasks: vec![blink],
@@ -303,7 +340,16 @@ impl DocView {
 
     pub fn replace_doc(&mut self, doc: EditDoc, cx: &mut Context<Self>) {
         self.doc = doc;
+        self.writing_highlight = None;
         self.edited(cx);
+    }
+
+    /// Highlight the char currently being written by the running device job (`None` clears it).
+    pub fn set_writing_highlight(&mut self, i: Option<usize>, cx: &mut Context<Self>) {
+        if self.writing_highlight != i {
+            self.writing_highlight = i;
+            cx.notify();
+        }
     }
 
     /// Typed / pasted text at the selection (also used by the autotest).
@@ -351,8 +397,31 @@ impl DocView {
         let by_id = self.doc.char_fonts().into_iter().filter_map(|(id, n)| st.run_fonts.get(n).cloned().flatten().map(|f| (id, f))).collect();
         let fonts = RunFonts { base: &*st.font_set, by_id };
         let blocks = self.doc.blocks();
-        let flow = layout::Flow { chars: self.doc.chars(), ids: self.doc.ids(), paras: self.doc.document().paras(), joins: &joins, tuning: &tuning, styles: &styles, deform_cache: Some(&self.deform_cache), blocks: &blocks };
-        layout::layout_flow(&flow, &fonts, params)
+        // Rebase the layout when every visible char has an explicit size (see the helper).
+        let d = self.doc.document();
+        let norm = explicit_layout_norm(&self.doc, &styles);
+        let params = if (norm - 1.0).abs() > 1e-6 {
+            let mut p = params.clone();
+            p.mm_per_unit *= norm;
+            p
+        } else {
+            params.clone()
+        };
+        let adjusted: Vec<Option<layout::CharStyle>>;
+        let flow_styles: &[Option<layout::CharStyle>] = if (norm - 1.0).abs() > 1e-6 {
+            adjusted = styles
+                .iter()
+                .map(|st| match st {
+                    Some(s) => Some(layout::CharStyle { scale: s.scale / norm, ..*s }),
+                    None => Some(layout::CharStyle { scale: 1.0 / norm, ..Default::default() }),
+                })
+                .collect();
+            &adjusted
+        } else {
+            &styles
+        };
+        let flow = layout::Flow { chars: self.doc.chars(), ids: self.doc.ids(), paras: d.paras(), joins: &joins, tuning: &tuning, styles: flow_styles, deform_cache: Some(&self.deform_cache), blocks: &blocks };
+        layout::layout_flow(&flow, &fonts, &params)
     }
 
     /// Load the fonts characters name (字体) that are not cached yet; the main font is the
@@ -390,6 +459,10 @@ impl DocView {
     fn after_move(&mut self, cx: &mut Context<Self>) {
         self.caret_visible = true;
         self.reveal_caret = true;
+        // The floating mini toolbar belongs to the selection: shown while text is selected and
+        // hidden once the selection collapses. Pointer movement never hides it, so it can be
+        // reached and clicked.
+        self.mini_open = !self.doc.selection().is_empty();
         cx.notify();
     }
 
@@ -628,18 +701,21 @@ impl DocView {
         self.doc.chars()
     }
     /// The body text's em (mm): what 排版体检 measures gaps against.
-    fn em_mm(cx: &App) -> f32 {
-        penkaku_core::calibration::mm_per_unit_for_font_size(cx.global::<AppState>().settings.page.font_size) * layout::EM_UNITS
+    fn em_mm(&self, cx: &App) -> f32 {
+        let st = cx.global::<AppState>();
+        let styles = self.doc.styles(st.settings.page.font_size * PT_PER_SIZE);
+        let norm = explicit_layout_norm(&self.doc, &styles);
+        penkaku_core::calibration::mm_per_unit_for_font_size(st.settings.page.font_size) * layout::EM_UNITS * norm
     }
     /// 排版体检: wide gaps, overflow and collisions on the laid-out page.
     pub fn layout_issues(&self, cx: &App) -> Vec<layout::inspect::Anomaly> {
-        layout::inspect::inspect(&self.layout, self.doc.chars(), Self::em_mm(cx))
+        layout::inspect::inspect(&self.layout, self.doc.chars(), self.em_mm(cx))
     }
     /// 收紧大空隙 (`tighten`) or 基线拉平 on the selected lines (or every line) through 字符微调,
     /// one undo step; returns how many chars moved.
     pub fn fix_layout(&mut self, tighten: bool, cx: &mut Context<Self>) -> usize {
         use layout::inspect;
-        let em = Self::em_mm(cx);
+        let em = self.em_mm(cx);
         let (doc, chars) = (&self.layout, self.doc.chars());
         let lines = inspect::lines_of(doc, self.doc.selection());
         let moves: Vec<(usize, f32, f32)> = if tighten {
@@ -696,6 +772,150 @@ impl DocView {
             self.edited(cx);
         }
         n
+    }
+    /// Blank lines at the top of each layout page, as char ranges including their newline.
+    fn page_leading_blank_ranges(&self) -> Vec<Range<usize>> {
+        let chars = self.doc.chars();
+        let mut out = Vec::new();
+        for page in 0..self.layout.pages.len().max(1) {
+            let mut lines: Vec<&layout::LineInfo> = self.layout.lines.iter().filter(|l| l.page == page).collect();
+            lines.sort_by_key(|l| l.start);
+            for line in lines {
+                if let Some(r) = blank_line_range(chars, line) {
+                    out.push(r);
+                } else {
+                    break;
+                }
+            }
+        }
+        out.sort_by_key(|r| r.start);
+        out.dedup();
+        out
+    }
+    /// Remove blank lines at the top of every page until no page has one (removing a blank
+    /// line can repaginate a new blank line onto another page). Returns lines removed.
+    fn cascade_page_blank_lines(&mut self, cx: &mut Context<Self>) -> usize {
+        let mut total = 0;
+        for _ in 0..64 {
+            let ranges = self.page_leading_blank_ranges();
+            if ranges.is_empty() {
+                break;
+            }
+            total += ranges.len();
+            self.doc.replace_many(ranges.into_iter().map(|r| (r, String::new())).collect());
+            self.relayout(cx);
+        }
+        total
+    }
+    /// 消除首行空行: no selection removes blank lines at the top of every page repeatedly
+    /// (cascading repagination) and clears document-start blanks, all in one undo step. With a
+    /// selection keeps the selection-based cleanup.
+    pub fn remove_leading_blank_lines(&mut self, cx: &mut Context<Self>) -> usize {
+        if !self.doc.selection().is_empty() {
+            let n = self.doc.remove_leading_blank_lines();
+            if n > 0 {
+                self.edited(cx);
+            }
+            return n;
+        }
+        let mark = self.doc.undo_mark();
+        let mut total = self.cascade_page_blank_lines(cx);
+        if total == 0 {
+            let n = self.doc.remove_leading_blank_lines();
+            if n > 0 {
+                self.relayout(cx);
+                total = n;
+            }
+        }
+        if total > 0 {
+            self.doc.fold_undo_since(mark);
+            self.dirty_draft = true;
+            self.after_move(cx);
+        }
+        total
+    }
+    /// One-click 按手写整理. Order: remove current page-leading blanks (below-separator item 1),
+    /// 统一为正文, then the character clean-ups (arrows → 标点半角 → 符号/中英/标点空格), then
+    /// re-check page-leading blanks because text/layout edits can repaginate; everything is one
+    /// undo step.
+    pub fn clean_handwriting(&mut self, arrows: bool, cx: &mut Context<Self>) -> usize {
+        let mark = self.doc.undo_mark();
+        let whole_doc = self.doc.selection().is_empty();
+        let mut total = if whole_doc { self.cascade_page_blank_lines(cx) } else { 0 };
+        let unified = self.doc.unify_body_text();
+        total += unified;
+        let text_changes = self.doc.clean_for_handwriting(arrows);
+        total += text_changes;
+        if unified + text_changes > 0 {
+            self.relayout(cx);
+            if whole_doc {
+                total += self.cascade_page_blank_lines(cx);
+            }
+        }
+        if total > 0 {
+            self.doc.fold_undo_since(mark);
+            self.dirty_draft = true;
+            self.after_move(cx);
+        }
+        total
+    }
+    /// 表格挤行: a row whose wrapped cells can each fit one line gets those cells shrunk; if
+    /// another wrapped cell in the row cannot be compressed, candidates instead get a balanced
+    /// two-line break (ABC\\nD → AB\\nCD); 3+ line cells caused by ASCII word-wrap get a
+    /// balanced two-line break at their original size when they fit two lines. One undo step;
+    /// returns (shrunk, balanced).
+    pub fn squeeze_table_cells(&mut self, cx: &mut Context<Self>) -> (usize, usize) {
+        let (edits, base_pt) = {
+            let st = cx.global::<AppState>();
+            let base_pt = st.settings.page.font_size * PT_PER_SIZE;
+            let mut params = st.settings.page_params_with(st.active_template().map(|t| t.ruling()).unwrap_or_default());
+            let (joins, tuning) = (self.doc.joins(), self.doc.tunings());
+            let styles = self.doc.styles(base_pt);
+            let by_id = self.doc.char_fonts().into_iter().filter_map(|(id, n)| st.run_fonts.get(n).cloned().flatten().map(|f| (id, f))).collect();
+            let fonts = RunFonts { base: &*st.font_set, by_id };
+            let blocks = self.doc.blocks();
+            let d = self.doc.document();
+            let norm = explicit_layout_norm(&self.doc, &styles);
+            let adjusted: Vec<Option<layout::CharStyle>>;
+            let flow_styles: &[Option<layout::CharStyle>] = if (norm - 1.0).abs() > 1e-6 {
+                params.mm_per_unit *= norm;
+                adjusted = styles
+                    .iter()
+                    .map(|st| match st {
+                        Some(s) => Some(layout::CharStyle { scale: s.scale / norm, ..*s }),
+                        None => Some(layout::CharStyle { scale: 1.0 / norm, ..Default::default() }),
+                    })
+                    .collect();
+                &adjusted
+            } else {
+                &styles
+            };
+            let flow = layout::Flow {
+                chars: self.doc.chars(),
+                ids: self.doc.ids(),
+                paras: d.paras(),
+                joins: &joins,
+                tuning: &tuning,
+                styles: flow_styles,
+                deform_cache: Some(&self.deform_cache),
+                blocks: &blocks,
+            };
+            let sel = self.doc.selection();
+            let within = if sel.is_empty() { 0..self.doc.len() } else { sel };
+            (layout::adjust_table_cells(&flow, &fonts, &params, within), base_pt)
+        };
+        let (mut sizes, mut breaks) = (Vec::new(), Vec::new());
+        for fix in edits {
+            match fix {
+                layout::TableCellFix::Shrink { range, factor } => sizes.push((range, factor)),
+                layout::TableCellFix::Balance { at } => breaks.push(at),
+            }
+        }
+        let (shrunk, balanced) = self.doc.apply_table_fixes(&sizes, &breaks, base_pt);
+        if shrunk + balanced > 0 {
+            self.edited(cx);
+        }
+        (shrunk, balanced)
     }
     /// Replace several ranges (替换 / 全部替换, one undo step).
     pub fn replace_ranges(&mut self, edits: Vec<(Range<usize>, String)>, cx: &mut Context<Self>) {
@@ -868,6 +1088,15 @@ impl DocView {
     }
 
     fn mouse_move(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some((start, offset)) = self.middle_pan {
+            if e.pressed_button == Some(MouseButton::Middle) {
+                let d = e.position - start;
+                self.scroll.set_offset(point(offset.x - d.x, offset.y - d.y));
+                cx.notify();
+                return;
+            }
+            self.middle_pan = None;
+        }
         if self.origin_drag.is_some()
             && let Some(g) = self.geom.get()
         {
@@ -888,11 +1117,21 @@ impl DocView {
     fn mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         if std::mem::take(&mut self.selecting) {
             self.apply_painter(cx);
+            cx.notify();
         }
         if let Some(p) = self.origin_drag.take() {
             let st = cx.global_mut::<AppState>();
             st.settings.page.origin = sheet(&st.settings.page).snap_origin(p, ORIGIN_SNAP_MM);
             st.save_settings();
+            cx.notify();
+        }
+    }
+    fn middle_down(&mut self, e: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.middle_pan = Some((e.position, self.scroll.offset()));
+        cx.notify();
+    }
+    fn middle_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.middle_pan.take().is_some() {
             cx.notify();
         }
     }
@@ -995,7 +1234,10 @@ impl Render for DocView {
             BoxShadow { color: hsla(0., 0., 0., 0.10), offset: point(px(0.), px(1.)), blur_radius: px(2.), spread_radius: px(0.), inset: false },
             BoxShadow { color: hsla(0., 0., 0., 0.12), offset: point(px(0.), px(3.)), blur_radius: px(10.), spread_radius: px(0.), inset: false },
         ];
-        let (sel_color, caret_color, guide, missing_color) = (theme.selection, theme.primary, theme.border, theme.danger);
+        // Paper is always white in both themes, so marks drawn on it use paper-contrast colours
+        // instead of theme text colours that turn pale in dark mode.
+        let (sel_color, caret_color, guide, missing_color) = (theme.selection, theme.primary, theme.border, MISSING_COLOUR);
+        let writing_color = hsla(0.12, 0.9, 0.5, 1.0);
         let settings: &Settings = &cx.global::<AppState>().settings;
         let page = settings.page.clone();
         let page_prepaint = page.clone();
@@ -1015,11 +1257,13 @@ impl Render for DocView {
         let ink_of = self.ink_of.clone();
         let path_cache = self.paths.clone();
         let sel = self.doc.selection();
+        let writing_hi = self.writing_highlight;
         let caret = self.doc.caret();
         let marked = self.doc.marked();
         let show_caret = focused && self.caret_visible && sel.is_empty();
         let zoom = self.zoom;
         let show_guides = cx.global::<AppState>().settings.ui.show_guides;
+        let show_watermark = ui.page_watermark;
         let origin_pt = self.origin_point(cx);
         let geom_out = self.geom.clone();
         let menu_geom = self.geom.clone();
@@ -1030,7 +1274,7 @@ impl Render for DocView {
         let menu_entity = entity.clone();
         let mini = self.mini_bar(cx);
 
-        div()
+        let desk = div()
             .id("doc-desk")
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus)
@@ -1079,8 +1323,10 @@ impl Render for DocView {
             .on_action(cx.listener(Self::redo))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::right_down))
+            .on_mouse_down(MouseButton::Middle, cx.listener(Self::middle_down))
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
+            .on_mouse_up(MouseButton::Middle, cx.listener(Self::middle_up))
             // A file dropped on the page is imported (导入).
             .on_drop(cx.listener(|_, paths: &ExternalPaths, w, cx| {
                 if let Some(p) = paths.paths().first() {
@@ -1088,7 +1334,6 @@ impl Render for DocView {
                 }
             }))
             .on_scroll(cx.listener(Self::scroll_zoom))
-            .children(mini)
             .cursor(CursorStyle::IBeam)
             .child(
                 canvas(
@@ -1127,6 +1372,9 @@ impl Render for DocView {
                                 window.paint_quad(outline(guides, guide.opacity(0.5), BorderStyle::Dashed));
                             }
                         }
+                        if show_watermark {
+                            paint_watermark(window, cx, &g, &visible);
+                        }
                         // 行号 / 页码 (preview only).
                         paint_numbers(window, cx, &g, &layout_doc, &visible, ui.line_numbers, ui.page_numbers);
                         // Template ruling (pre-printed on the paper; never plotted).
@@ -1138,6 +1386,14 @@ impl Render for DocView {
                                     window.paint_path(translated(p, o), GUIDE_COLOUR);
                                 }
                             }
+                        }
+                        // 书写中: the char at the device's current line progress.
+                        if let Some(bx) = writing_hi.and_then(|i| layout_doc.boxes.get(i)).filter(|b| on_screen(b.page)) {
+                            let line = layout_doc.lines[bx.line];
+                            let x1 = if bx.x1 > bx.x0 { bx.x1 } else { bx.x0 + 2.0 };
+                            let rect = Bounds::from_corners(g.screen(bx.page, bx.x0, line.top), g.screen(bx.page, x1, line.bottom));
+                            window.paint_quad(fill(rect, writing_color.opacity(0.28)));
+                            window.paint_quad(outline(rect, writing_color.opacity(0.9), BorderStyle::Solid));
                         }
                         // Selection.
                         for i in sel.clone() {
@@ -1278,7 +1534,8 @@ impl Render for DocView {
                         .submenu("书写此页", window, cx, |m, _w, _cx| m.menu("直接书写", Box::new(am::WritePage)).menu("上传SD卡书写", Box::new(am::WritePageSd)))
                         .menu("工作区巡边", Box::new(am::PatrolPage))
                         .menu("绘制框架线", Box::new(am::DrawFrame))
-                        .menu("从这里断点续写", Box::new(am::ResumeHere));
+                        .menu("从这里断点续写", Box::new(am::ResumeHere))
+                        .menu("局部重写选中的文字", Box::new(am::RedoSelection));
                     if table {
                         m.separator()
                             .submenu("刷新数据", window, cx, |m, _w, _cx| m.menu("本页", Box::new(am::RefreshPage)).menu("所有页", Box::new(am::RefreshAll)))
@@ -1287,7 +1544,57 @@ impl Render for DocView {
                         m
                     }
                 }
-            })
+            });
+        // Always-visible vertical/horizontal scrollbar over the desk, as a sibling of the
+        // scrolling element so it stays in the viewport instead of scrolling with the pages.
+        // The mini toolbar lives in its own clipped overlay too: it must stay inside the document
+        // pane instead of scrolling with the pages or floating over the ribbon/status bar.
+        let mini_layer = mini.map(|bar| Self::format_actions(div().id("mini-layer").absolute().inset_0().overflow_hidden(), cx).child(bar));
+        div()
+            .relative()
+            .size_full()
+            .child(desk)
+            .children(mini_layer)
+            .child(div().absolute().inset_0().child(Scrollbar::new(&scroll).mode(ScrollbarMode::Always).viewport_from_layout()))
+    }
+}
+
+/// One blank line's char range (including its newline) when `line` is blank (only whitespace).
+fn blank_line_range(chars: &[char], line: &layout::LineInfo) -> Option<Range<usize>> {
+    let start = line.start.min(chars.len());
+    let end = line.end.min(chars.len());
+    if start > end {
+        return None;
+    }
+    if start == end {
+        return (chars.get(start) == Some(&'\n')).then_some(start..start + 1);
+    }
+    if !chars[start..end].iter().all(|c| c.is_whitespace()) {
+        return None;
+    }
+    if chars.get(end) == Some(&'\n') {
+        Some(start..end + 1)
+    } else if end == chars.len() {
+        Some(start..end)
+    } else {
+        None
+    }
+}
+
+/// 页码水印: a faint, large page number in the centre of each page (view only).
+fn paint_watermark(window: &mut Window, cx: &mut App, g: &Geom, visible: &[usize]) {
+    let size_f = (g.page_w.min(g.page_h) * 0.13).clamp(18.0, 320.0);
+    let size = px(size_f);
+    let colour = hsla(0.0, 0.0, 0.45, 0.22);
+    let font = window.text_style().font();
+    for &k in visible {
+        let s: SharedString = format!("第 {} 页", k + 1).into();
+        let run = TextRun { len: s.len(), font: font.clone(), color: colour, background_color: None, underline: None, strikethrough: None };
+        let shaped = window.text_system().shape_line(s, size, &[run], None);
+        let o = g.page_origin(k);
+        let x = o.x + px(g.page_w / 2.0) - shaped.width / 2.0;
+        let y = o.y + px(g.page_h / 2.0) - size * 0.6;
+        let _ = shaped.paint(point(x, y), size * 1.2, TextAlign::Left, None, window, cx);
     }
 }
 
@@ -1369,6 +1676,8 @@ pub fn paint_guides(window: &mut Window, guides: &[penkaku_core::layout::Guide],
 }
 
 const GUIDE_COLOUR: Hsla = Hsla { h: 210.0 / 360.0, s: 0.65, l: 0.55, a: 0.55 };
+/// Missing-glyph boxes and overflow badges on the white paper.
+const MISSING_COLOUR: Hsla = Hsla { h: 0.0, s: 0.72, l: 0.45, a: 1.0 };
 
 /// Built page paths, keyed by the layout (its `Arc` address) and zoom; cleared when either
 /// changes. Paths are in page-local px (page top-left = 0, 0) and moved into place per frame.
@@ -1478,6 +1787,31 @@ fn guide_path(guides: &[penkaku_core::layout::Guide], to_px: impl Fn(f32, f32) -
 #[cfg(test)]
 mod geom_tests {
     use super::*;
+
+    #[core::prelude::v1::test]
+    fn explicit_sizes_normalize_layout_base() {
+        let mut d = EditDoc::from_text("ab");
+        // Plain text inherits the page default: no normalization.
+        assert_eq!(explicit_layout_norm(&d, &d.styles(35.0)), 1.0);
+        d.select_range(0..2);
+        d.set_attrs(|a| a.size_pt = Some(21.0));
+        let norm_35 = explicit_layout_norm(&d, &d.styles(35.0));
+        let norm_24 = explicit_layout_norm(&d, &d.styles(24.0));
+        assert!((norm_35 - 0.6).abs() < 1e-5, "{norm_35}");
+        assert!((norm_24 - 0.875).abs() < 1e-5, "{norm_24}");
+        // The font size cancels out of the actual layout base.
+        assert!((1.75 * norm_35 - 1.2 * norm_24).abs() < 1e-5);
+    }
+
+    #[core::prelude::v1::test]
+    fn blank_line_range_reads_empty_and_whitespace_lines() {
+        let line = |start, end| layout::LineInfo { page: 0, top: 0.0, bottom: 0.0, start, end, right: 0.0 };
+        let chars: Vec<char> = "\n \n甲\n".chars().collect();
+        assert_eq!(blank_line_range(&chars, &line(0, 0)), Some(0..1));
+        assert_eq!(blank_line_range(&chars, &line(1, 2)), Some(1..3));
+        assert_eq!(blank_line_range(&chars, &line(3, 4)), None);
+        assert_eq!(blank_line_range(&chars, &line(5, 5)), None);
+    }
 
     #[core::prelude::v1::test]
     fn double_page_places_pages_in_rows_of_two_and_hit_tests_back() {

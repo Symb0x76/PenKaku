@@ -43,6 +43,12 @@ pub struct JobState {
     pub recovered: Option<(usize, bool)>,
     /// A 落笔校准 test, not the document: its end touches no 书写 / 断点续写 state.
     pub calibration: bool,
+    /// 局部重写: rewrite selected strokes of one page without touching document / resume state.
+    pub local_rewrite: bool,
+    /// 落笔深度网格校准测试（临时任务，不触碰文档 / 断点续写）。
+    pub depth_probe: bool,
+    /// 落笔深度网格校准验证书写（临时任务，不触碰文档 / 断点续写）。
+    pub depth_verify: bool,
 }
 
 impl JobState {
@@ -88,6 +94,11 @@ pub struct DevicePanel {
     /// 自定义命令 expanded.
     custom_open: bool,
     pub params: Entity<DeviceParams>,
+    /// 深度校准探针工位与每工位用户选中的档位（0..9, None=未选）。
+    depth_stations: Vec<penkaku_output::ProbeStation>,
+    depth_picks: Vec<Option<usize>>,
+    /// 当前网格偏置草案（按工位顺序，mm；打开对话框时从已启用校准载入，可 −/+ 微调）。
+    depth_manual: Vec<f32>,
     /// In an alarm episode (toast already shown), and the last `ALARM:n` text seen.
     alarm: bool,
     last_alarm: Option<String>,
@@ -140,6 +151,9 @@ impl DevicePanel {
             console_open: false,
             custom_open: true,
             params,
+            depth_stations: Vec::new(),
+            depth_picks: Vec::new(),
+            depth_manual: Vec::new(),
             alarm: false,
             last_alarm: None,
             auto_paused: false,
@@ -253,7 +267,17 @@ impl DevicePanel {
     }
     pub fn run(&mut self, job: Job, cx: &mut Context<Self>) {
         let (page, pages) = (job.first_page, job.first_page + job.pages.len());
-        self.job = Some(JobState { page, pages, done: 0, total: 0, paused: false, pen: None, reconnecting: None, recovered: None, calibration: false });
+        self.job = Some(JobState { page, pages, done: 0, total: 0, paused: false, pen: None, reconnecting: None, recovered: None, calibration: false, local_rewrite: false, depth_probe: false, depth_verify: false });
+        self.params.update(cx, |p, cx| p.set_busy(true, cx));
+        self.handle.send(Command::Run(job));
+        cx.notify();
+    }
+
+    /// 局部重写: rewrite selected strokes of `page` in place (ink skips / faint strokes);
+    /// treated like 落笔校准 as a transient job, not a document writing job.
+    pub fn run_local_rewrite(&mut self, page: usize, job: Job, cx: &mut Context<Self>) {
+        self.job = Some(JobState { page, pages: page + 1, done: 0, total: 0, paused: false, pen: None, reconnecting: None, recovered: None, calibration: false, local_rewrite: true, depth_probe: false, depth_verify: false });
+        self.params.update(cx, |p, cx| p.set_busy(true, cx));
         self.handle.send(Command::Run(job));
         cx.notify();
     }
@@ -262,19 +286,23 @@ impl DevicePanel {
     fn run_ladder(&mut self, zs: &[f32], cx: &mut Context<Self>) {
         let profile = cx.global::<AppState>().settings.device.profile.clone();
         let code = penkaku_output::depth_ladder(zs, &profile);
-        self.job = Some(JobState { page: 0, pages: 1, done: 0, total: 0, paused: false, pen: None, reconnecting: None, recovered: None, calibration: true });
+        self.job = Some(JobState { page: 0, pages: 1, done: 0, total: 0, paused: false, pen: None, reconnecting: None, recovered: None, calibration: true, local_rewrite: false, depth_probe: false, depth_verify: false });
+        self.params.update(cx, |p, cx| p.set_busy(true, cx));
         self.handle.send(Command::Run(Job { pages: vec![code.text], maps: vec![code.stroke_lines], ..Default::default() }));
         cx.notify();
     }
 
-    /// The picked 落笔校准 line becomes the 落笔高度.
+    /// The picked 落笔校准 line becomes the 落笔高度 and is saved to the settings file. Reload
+    /// the 参数设置 form at once so its stale 落笔高度 field cannot write the old value back later.
     fn set_pen_down(&mut self, z: f32, window: &mut Window, cx: &mut Context<Self>) {
         let st = cx.global_mut::<AppState>();
         st.settings.device.profile.pen_down_z = z;
         let p = st.settings.device.profile.clone();
         st.save_settings();
         self.handle.send(Command::SetProfile(p));
+        self.params.update(cx, |params, cx| params.load(window, cx));
         window.push_notification(Notification::success(format!("落笔高度已设为 {}", penkaku_core::profile::num(z))), cx);
+        window.close_dialog(cx);
         cx.notify();
     }
 
@@ -287,15 +315,51 @@ impl DevicePanel {
             window.push_notification(Notification::warning("落笔校准只适用于步进或舵机抬笔的设备"), cx);
             return;
         }
-        let zs = p.ladder_levels();
+        let saved = cx.global::<AppState>().settings.device.calibration_levels.clone();
+        let zs = p.calibration_levels(&saved);
+        if zs != saved {
+            let st = cx.global_mut::<AppState>();
+            st.settings.device.calibration_levels = zs;
+            st.save_settings();
+        }
         let unit = if p.device_type == DeviceType::ServoPenUp { "°" } else { " mm" };
         let panel = cx.entity();
         window.open_dialog(cx, move |d, _w, cx| {
             let muted = cx.theme().muted_foreground;
-            let cur = cx.global::<AppState>().settings.device.profile.pen_down_z;
+            let st = cx.global::<AppState>();
+            let p = st.settings.device.profile.clone();
+            let cur = p.pen_down_z;
+            let zs = p.calibration_levels(&st.settings.device.calibration_levels);
             let ready = panel.read(cx).is_connected() && !panel.read(cx).busy();
             let (pt, zt) = (panel.clone(), zs.clone());
-            let start = Button::new("ladder-start").small().primary().label("开始测试").disabled(!ready).on_click(move |_: &ClickEvent, _w, cx| pt.update(cx, |v, cx| v.run_ladder(&zt, cx)));
+            let start = Button::new("ladder-start").small().primary().label("开始测试").disabled(!ready).on_click(move |_: &ClickEvent, w, cx| {
+                let (pt, zs) = (pt.clone(), zt.clone());
+                let count = zs.len();
+                w.open_alert_dialog(cx, move |a, _w, _cx| {
+                    let (pt, zs) = (pt.clone(), zs.clone());
+                    a.title("开始落笔校准测试？")
+                        .description(format!("测试会在纸上画出 {count} 条由浅到深的竖线，落笔过深时可能划伤或报废当前纸张。请确认已放好可测试的纸，并已将笔移到空白处、设为原点。"))
+                        .confirm()
+                        .ok_text("开始测试")
+                        .on_ok(move |_, w, cx| {
+                            if !pt.read(cx).is_connected() || pt.read(cx).busy() {
+                                w.push_notification(Notification::warning("请先连接设备，并等当前任务结束"), cx);
+                            } else {
+                                let zs = zs.clone();
+                                pt.update(cx, |v, cx| v.run_ladder(&zs, cx));
+                            }
+                            true
+                        })
+                });
+            });
+            let recenter = Button::new("ladder-recenter").xsmall().ghost().label("重新居中档位").tooltip("以当前落笔高度为中心重新生成档位").on_click(|_: &ClickEvent, _w, cx| {
+                let p = cx.global::<AppState>().settings.device.profile.clone();
+                let levels = p.ladder_levels();
+                let st = cx.global_mut::<AppState>();
+                st.settings.device.calibration_levels = levels;
+                st.save_settings();
+                cx.refresh_windows();
+            });
             let picks = zs.iter().enumerate().fold(h_flex().flex_wrap().gap_1(), |row, (i, &z)| {
                 let pp = panel.clone();
                 let b = Button::new(("ladder-pick", i)).small().label(format!("{} · {}{unit}", i + 1, num(z)));
@@ -306,14 +370,390 @@ impl DevicePanel {
                 v_flex()
                     .gap_2()
                     .child(div().text_sm().child(format!(
-                        "1. 放好纸，把笔移到空白处并「设为原点」。\n2. 点「开始测试」：从原点向右画 {} 条竖线（间距 {} mm），从浅到深。\n3. 选出线条最清楚、又不划纸的那一条，点下面对应的编号，它的深度就成为落笔高度。",
+                        "1. 放好纸，把笔移到空白处并「设为原点」。\n2. 点「开始测试」：从原点向右画 {} 条竖线（间距 {} mm），从浅到深；已启用深度网格时会自动叠加机器补偿。\n3. 选出线条最清楚、又不划纸的那一条，点下面对应的编号，它的深度就成为落笔高度。\n本校准是叠加在深度网格之上的全局笔深；换笔后只需重做本校准，深度网格无需重做。",
                         zs.len(),
                         num(penkaku_output::LADDER_GAP_MM)
                     )))
-                    .child(div().text_xs().text_color(muted).child("第 1、6、11 条更长，方便数。当前落笔高度高亮显示。"))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .flex_wrap()
+                            .child(div().text_xs().text_color(muted).child("第 1、6、11 条更长，方便数。当前落笔高度高亮显示。"))
+                            .child(recenter),
+                    )
                     .child(h_flex().child(start).when(!ready, |el| el.child(div().pl_2().text_xs().text_color(muted).child("请先连接设备，并等当前任务结束"))))
                     .child(picks),
             )
+            .on_ok(|_, _, _| false)
+        });
+    }
+    /// 落笔深度网格校准测试：画 3×3 工位 × 9 档探针。
+    fn run_depth_probe(&mut self, cx: &mut Context<Self>) {
+        let levels = penkaku_core::depth::depth_probe_levels();
+        let profile = cx.global::<AppState>().settings.device.profile.clone();
+        let code = penkaku_output::depth_probe(&self.depth_stations, &levels, &profile);
+        self.job = Some(JobState { page: 0, pages: 1, done: 0, total: 0, paused: false, pen: None, reconnecting: None, recovered: None, calibration: false, local_rewrite: false, depth_probe: true, depth_verify: false });
+        self.params.update(cx, |p, cx| p.set_busy(true, cx));
+        self.handle.send(Command::Run(Job { pages: vec![code.text], maps: vec![code.stroke_lines], ..Default::default() }));
+        cx.notify();
+    }
+
+    fn has_active_depth_calibration(&self, cx: &App) -> bool {
+        let p = &cx.global::<AppState>().settings.device.profile;
+        p.depth_calibration.as_ref().is_some_and(|c| c.applies_to(p.device_type, p.axis_map))
+    }
+
+    /// 按当前校准在 3×3 九个区域靠近边缘书写多字示例，观察墨迹深浅。
+    fn run_depth_verify(&mut self, cx: &mut Context<Self>) {
+        let (sheet, origin, profile, font) = {
+            let st = cx.global::<AppState>();
+            let s = &st.settings;
+            (
+                penkaku_output::Sheet { paper: s.page.paper, margins: s.page.margins },
+                s.page.origin,
+                s.device.profile.clone(),
+                st.font_set.clone(),
+            )
+        };
+        let code = penkaku_output::depth_verify(&sheet, origin, &*font, &profile);
+        self.job = Some(JobState { page: 0, pages: 1, done: 0, total: 0, paused: false, pen: None, reconnecting: None, recovered: None, calibration: false, local_rewrite: false, depth_probe: false, depth_verify: true });
+        self.params.update(cx, |p, cx| p.set_busy(true, cx));
+        self.handle.send(Command::Run(Job { pages: vec![code.text], maps: vec![code.stroke_lines], ..Default::default() }));
+        cx.notify();
+    }
+
+    fn clear_depth_calibration(&mut self, cx: &mut Context<Self>) -> bool {
+        let st = cx.global_mut::<AppState>();
+        let had = st.settings.device.profile.depth_calibration_file.is_some() || st.settings.device.profile.depth_calibration.is_some();
+        st.settings.device.profile.depth_calibration_file = None;
+        st.settings.device.profile.depth_calibration = None;
+        let p = st.settings.device.profile.clone();
+        st.save_settings();
+        self.handle.send(Command::SetProfile(p));
+        cx.notify();
+        had
+    }
+
+    /// Write a fitted grid file, update the profile (origin offset moved into `pen_down_z`) and
+    /// notify the device. Returns `(old_base, new_base, r0)`.
+    fn store_depth_grid(&mut self, cal: penkaku_core::depth::DepthCalibration, r0: f32, old_base: f32, cx: &mut Context<Self>) -> Result<(f32, f32, f32), String> {
+        use penkaku_core::depth::DEPTH_CALIBRATION_FILE;
+        let p = cx.global::<AppState>().settings.device.profile.clone();
+        let file = DEPTH_CALIBRATION_FILE;
+        let dir = {
+            let st = cx.global::<AppState>();
+            st.settings_path.parent().unwrap_or_else(|| std::path::Path::new(".")).to_path_buf()
+        };
+        cal.save(&dir.join(file)).map_err(|e| e.to_string())?;
+        let away = if p.pen_down_z >= p.pen_up_z { 1.0 } else { -1.0 };
+        let new_base = old_base + away * r0;
+        let st = cx.global_mut::<AppState>();
+        st.settings.device.profile.pen_down_z = new_base;
+        st.settings.device.profile.depth_calibration_file = Some(file.into());
+        st.settings.device.profile.depth_calibration = Some(Box::new(cal));
+        let prof = st.settings.device.profile.clone();
+        st.save_settings();
+        self.handle.send(Command::SetProfile(prof));
+        cx.notify();
+        Ok((old_base, new_base, r0))
+    }
+
+    /// 按用户选择的 9 档位计算网格并保存，同步更新原点落笔高度。
+    fn save_depth_calibration(&mut self, stations: &[penkaku_output::ProbeStation], levels: &[f32], picks: &[Option<usize>], cx: &mut Context<Self>) -> Result<(f32, f32, f32), String> {
+        use penkaku_core::depth::DepthCalibration;
+        use penkaku_core::profile::DeviceType;
+        let p = cx.global::<AppState>().settings.device.profile.clone();
+        if p.device_type != DeviceType::StepperPenUp {
+            return Err("落笔深度校准只适用于步进抬笔设备".into());
+        }
+        if stations.is_empty() || stations.len() != picks.len() {
+            return Err("采样工位不完整".into());
+        }
+        let mut pts = Vec::with_capacity(stations.len());
+        for (s, pick) in stations.iter().zip(picks) {
+            let Some(i) = *pick else { return Err("还有工位没有选择最佳线".into()) };
+            let Some(&depth) = levels.get(i) else { return Err("档位越界".into()) };
+            let (mx, my) = p.axis_map.apply((s.x, s.y));
+            pts.push((mx, my, depth));
+        }
+        let (cal, r0) = DepthCalibration::from_probe(p.name.clone(), p.axis_map, &pts).map_err(|e| e.to_string())?;
+        self.store_depth_grid(cal, r0, p.pen_down_z, cx)
+    }
+
+    /// 保存当前网格偏置的手动微调值（按工位顺序，mm，相对当前落笔高度）。
+    fn save_depth_manual(&mut self, stations: &[penkaku_output::ProbeStation], values: &[f32], cx: &mut Context<Self>) -> Result<(f32, f32, f32), String> {
+        use penkaku_core::depth::DepthCalibration;
+        use penkaku_core::profile::DeviceType;
+        let p = cx.global::<AppState>().settings.device.profile.clone();
+        if p.device_type != DeviceType::StepperPenUp {
+            return Err("落笔深度校准只适用于步进抬笔设备".into());
+        }
+        if stations.is_empty() || stations.len() != values.len() {
+            return Err("采样工位不完整".into());
+        }
+        let mut pts = Vec::with_capacity(stations.len());
+        for (s, &depth) in stations.iter().zip(values) {
+            if !depth.is_finite() || depth.abs() > 5.0 {
+                return Err("偏置超出合理范围（±5 mm）".into());
+            }
+            let (mx, my) = p.axis_map.apply((s.x, s.y));
+            pts.push((mx, my, depth));
+        }
+        let (cal, r0) = DepthCalibration::from_probe(p.name.clone(), p.axis_map, &pts).map_err(|e| e.to_string())?;
+        self.store_depth_grid(cal, r0, p.pen_down_z, cx)
+    }
+
+    /// 深度网格校准：按当前可写框 0%/50%/100% 生成 3×3 工位探针，用户在对话框选每工位最佳档位。
+    pub(crate) fn open_depth_calibration(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use penkaku_core::profile::{DeviceType, num};
+        let p = cx.global::<AppState>().settings.device.profile.clone();
+        if p.device_type != DeviceType::StepperPenUp {
+            window.push_notification(Notification::warning("深度校准只适用于步进抬笔的设备"), cx);
+            return;
+        }
+        let has_saved = p.depth_calibration_file.is_some() || p.depth_calibration.is_some();
+        if self.busy() || (!self.is_connected() && !has_saved) {
+            window.push_notification(Notification::warning("请先连接设备，并等当前任务结束再深度校准"), cx);
+            return;
+        }
+        let st = cx.global::<AppState>();
+        let sheet = penkaku_output::Sheet { paper: st.settings.page.paper, margins: st.settings.page.margins };
+        let (w, h) = sheet.frame();
+        // 3 columns of 15 mm lines and 3 rows whose 24 mm stacks must not collide.
+        if w < penkaku_output::DEPTH_PROBE_LINE_MM * 3.0 || h < penkaku_output::DEPTH_PROBE_GAP_MM * 32.0 {
+            window.push_notification(Notification::warning("当前可写区域太小，放不下 3×3 深度探针图案"), cx);
+            return;
+        }
+        let stations = penkaku_output::probe_stations(&sheet, st.settings.page.origin, 3, 3);
+        let origin_label = st.settings.page.origin.label();
+        let levels = penkaku_core::depth::depth_probe_levels();
+        self.depth_stations = stations.clone();
+        self.depth_picks = vec![None; stations.len()];
+        self.depth_manual = stations
+            .iter()
+            .map(|s| {
+                let (mx, my) = p.axis_map.apply((s.x, s.y));
+                p.depth_calibration.as_ref().filter(|c| c.applies_to(p.device_type, p.axis_map)).map_or(0.0, |c| c.offset_depth(mx, my))
+            })
+            .collect();
+        let panel = cx.entity();
+        window.open_dialog(cx, move |d, _w, cx| {
+            let theme = cx.theme();
+            let muted = theme.muted_foreground;
+            let (ready, picks, manual, active, active_cal) = {
+                let p = &cx.global::<AppState>().settings.device.profile;
+                let panel = panel.read(cx);
+                let active_cal = p.depth_calibration.as_ref().is_some_and(|c| c.applies_to(p.device_type, p.axis_map));
+                let active = match &p.depth_calibration {
+                    Some(c) => format!("当前已启用 {}×{} 网格校准", c.xs.len(), c.ys.len()),
+                    None => "当前未启用网格校准".into(),
+                };
+                (panel.is_connected() && !panel.busy(), panel.depth_picks.clone(), panel.depth_manual.clone(), active, active_cal)
+            };
+            let (pt, stations_c, levels_c) = (panel.clone(), stations.clone(), levels.clone());
+            let start = Button::new("depth-grid-start").small().primary().label("开始测试").disabled(!ready).on_click(move |_: &ClickEvent, w, cx| {
+                let (pt, stations_c, levels_c) = (pt.clone(), stations_c.clone(), levels_c.clone());
+                w.open_alert_dialog(cx, move |a, _w, _cx| {
+                    let (pt, levels_c) = (pt.clone(), levels_c.clone());
+                    a.title("开始深度网格校准测试？")
+                        .description(format!("测试会在可写框内 3×3 共 {} 个工位各画 {} 条由浅到深的短线（落笔过深可能划伤或报废纸张）。请确认已放好测试纸、按当前书写原点设好原点，并保证设备空闲。", stations_c.len(), levels_c.len()))
+                        .confirm()
+                        .ok_text("开始测试")
+                        .on_ok(move |_, w, cx| {
+                            if !pt.read(cx).is_connected() || pt.read(cx).busy() {
+                                w.push_notification(Notification::warning("请先连接设备，并等当前任务结束"), cx);
+                            } else {
+                                pt.update(cx, |v, cx| v.run_depth_probe(cx));
+                            }
+                            true
+                        })
+                });
+            });
+            let clear = Button::new("depth-grid-clear").xsmall().ghost().label("清除校准").on_click({
+                let pp = panel.clone();
+                move |_: &ClickEvent, w, cx| {
+                    let had = pp.update(cx, |v, cx| v.clear_depth_calibration(cx));
+                    if had {
+                        w.push_notification(Notification::info("已清除落笔深度校准（落笔高度保持不变）"), cx);
+                    }
+                    cx.refresh_windows();
+                }
+            });
+            let verify = Button::new("depth-grid-verify").small().outline().label("验证当前校准").disabled(!ready || !active_cal).tooltip("按已保存的网格校准，在 3×3 九个区域靠近书写区边缘多写几个示例字，观察墨迹深浅").on_click({
+                let pp = panel.clone();
+                move |_: &ClickEvent, w, cx| {
+                    let pp = pp.clone();
+                    w.open_alert_dialog(cx, move |a, _w, _cx| {
+                        let pp = pp.clone();
+                        a.title("开始验证当前深度校准？")
+                            .description("验证会在可写框的 3×3 九个区域、尽量贴近书写区边缘各写一组多笔画示例字（按当前已保存的深度校准网格调整落笔深度）。请确认已放好纸张、按当前书写原点设好原点，并先用废纸确认。")
+                            .confirm()
+                            .ok_text("开始验证")
+                            .on_ok(move |_, w, cx| {
+                                let (connected, busy) = {
+                                    let panel = pp.read(cx);
+                                    (panel.is_connected(), panel.busy())
+                                };
+                                if !connected || busy {
+                                    w.push_notification(Notification::warning("请先连接设备，并等当前任务结束"), cx);
+                                } else if !pp.read(cx).has_active_depth_calibration(cx) {
+                                    w.push_notification(Notification::warning("当前没有可用的深度校准，请先完成校准并保存"), cx);
+                                } else {
+                                    pp.update(cx, |v, cx| v.run_depth_verify(cx));
+                                }
+                                true
+                            })
+                    });
+                }
+            });
+            let labels = ["左上", "上中", "右上", "左中", "中心", "右中", "左下", "下中", "右下"];
+            let border = cx.theme().border;
+            let primary = cx.theme().primary;
+            let mut grid_rows = Vec::new();
+            for r in 0..stations.len().div_ceil(3).min(3) {
+                let mut grid_row = h_flex().gap_2().items_start();
+                for c in 0..3 {
+                    let s = r * 3 + c;
+                    if s >= stations.len() {
+                        continue;
+                    }
+                    let selected = picks.get(s).and_then(|p| *p);
+                    let bias = manual.get(s).copied().unwrap_or(0.0);
+                    let pp_minus = panel.clone();
+                    let pp_plus = panel.clone();
+                    let mut cell = v_flex()
+                        .w(px(252.))
+                        .gap_1()
+                        .p_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(if selected.is_some() { primary } else { border })
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(labels.get(s).copied().unwrap_or("工位")))
+                                .child(
+                                    h_flex()
+                                        .gap_0p5()
+                                        .items_center()
+                                        .child(Button::new(("depth-minus", s)).xsmall().label("−").tooltip("偏置 −0.05 mm").on_click(move |_: &ClickEvent, _w, cx| {
+                                            pp_minus.update(cx, |t, _cx| {
+                                                if let Some(v) = t.depth_manual.get_mut(s) {
+                                                    *v = (*v - 0.05).clamp(-5.0, 5.0);
+                                                }
+                                            });
+                                            cx.refresh_windows();
+                                        }))
+                                        .child(div().text_xs().text_color(if selected.is_some() { primary } else { muted }).child(format!("{:+.2} mm", bias)))
+                                        .child(Button::new(("depth-plus", s)).xsmall().label("+").tooltip("偏置 +0.05 mm").on_click(move |_: &ClickEvent, _w, cx| {
+                                            pp_plus.update(cx, |t, _cx| {
+                                                if let Some(v) = t.depth_manual.get_mut(s) {
+                                                    *v = (*v + 0.05).clamp(-5.0, 5.0);
+                                                }
+                                            });
+                                            cx.refresh_windows();
+                                        })),
+                                ),
+                        );
+                    let mut levels_row = h_flex().gap_0p5();
+                    for (i, &level) in levels.iter().enumerate() {
+                        let pp = panel.clone();
+                        let active = selected == Some(i);
+                        let b = Button::new(("depth-pick", s * 16 + i)).xsmall().label(format!("{}", i + 1)).tooltip(format!("第 {} 档：偏移 {} mm", i + 1, num(level)));
+                        let b = if active { b.primary() } else { b.outline() };
+                        levels_row = levels_row.child(b.on_click(move |_: &ClickEvent, _w, cx| {
+                            pp.update(cx, |t, _cx| {
+                                if t.depth_picks.len() == 9 {
+                                    t.depth_picks[s] = Some(i);
+                                }
+                            });
+                            cx.refresh_windows();
+                        }));
+                    }
+                    cell = cell.child(levels_row);
+                    grid_row = grid_row.child(cell);
+                }
+                grid_rows.push(grid_row.into_any_element());
+            }
+            let all_picked = picks.len() == stations.len() && picks.iter().all(|p| p.is_some());
+            let save_manual = Button::new("depth-grid-save-manual").small().outline().label("保存手动偏置").on_click({
+                let pp = panel.clone();
+                let stations = stations.clone();
+                move |_: &ClickEvent, w, cx| {
+                    if pp.read(cx).busy() {
+                        w.push_notification(Notification::warning("请等当前任务结束再保存"), cx);
+                        return;
+                    }
+                    let values = pp.read(cx).depth_manual.clone();
+                    let res = pp.update(cx, |v, cx| v.save_depth_manual(&stations, &values, cx));
+                    match res {
+                        Ok((old_base, new_base, r0)) => {
+                            pp.update(cx, |t, cx| {
+                                t.params.update(cx, |p, cx| p.load(w, cx));
+                            });
+                            w.push_notification(
+                                Notification::success(format!("已保存手动网格偏置：原点修正 {:.3} mm，落笔高度 {} → {}", r0, num(old_base), num(new_base))),
+                                cx,
+                            );
+                            w.close_dialog(cx);
+                        }
+                        Err(e) => w.push_notification(Notification::error(format!("保存手动偏置失败：{e}")), cx),
+                    }
+                }
+            });
+            let save = Button::new("depth-grid-save").small().primary().label("保存并启用").disabled(!all_picked).on_click({
+                let pp = panel.clone();
+                let stations = stations.clone();
+                let levels = levels.clone();
+                move |_: &ClickEvent, w, cx| {
+                    let picks = pp.read(cx).depth_picks.clone();
+                    if picks.len() != stations.len() || picks.iter().any(|p| p.is_none()) {
+                        return;
+                    }
+                    if !pp.read(cx).is_connected() || pp.read(cx).busy() {
+                        w.push_notification(Notification::warning("请先连接设备，并等当前任务结束再保存"), cx);
+                        return;
+                    }
+                    let res = pp.update(cx, |v, cx| v.save_depth_calibration(&stations, &levels, &picks, cx));
+                    match res {
+                        Ok((old_base, new_base, r0)) => {
+                            pp.update(cx, |t, cx| {
+                                t.params.update(cx, |p, cx| p.load(w, cx));
+                            });
+                            w.push_notification(
+                                Notification::success(format!("已保存落笔深度校准（3×3 网格）：原点修正 {:.3} mm，落笔高度 {} → {}", r0, num(old_base), num(new_base))),
+                                cx,
+                            );
+                            w.close_dialog(cx);
+                        }
+                        Err(e) => w.push_notification(Notification::error(format!("保存落笔深度校准失败：{e}")), cx),
+                    }
+                }
+            });
+            let active_hint = active;
+            d.title("深度校准（机器底板 3×3 网格）").w(px(820.)).child(
+                v_flex()
+                    .gap_2()
+                    .child(div().text_sm().child(format!(
+                        "1. 放好测试纸，按当前书写原点（{}）设好原点；换笔后请先做一次单点「落笔校准」。
+2. 点「开始测试」：在可写框 3×3 个工位各画 {} 条短线（由浅到深，步进 {} mm，范围 ±{} mm）；第 1/5/9 条更长便于计数。
+3. 等测试结束后，在下面 3×3 对应位置格子里选择纸上最合适的那条线（1–{}），点「保存并启用」；每格右上「−/+」可按 0.05 mm 手动微调当前偏置，点「保存手动偏置」应用。
+网格只记录机器底板相对深度；以后换笔只需重做单点落笔校准，本网格无需重做。",
+                        origin_label.clone(),
+                        levels.len(),
+                        num(penkaku_core::depth::DEPTH_PROBE_STEP_MM),
+                        num((levels.len() - 1) as f32 / 2.0 * penkaku_core::depth::DEPTH_PROBE_STEP_MM),
+                        levels.len()
+                    )))
+                    .child(h_flex().gap_2().items_center().flex_wrap().child(start).child(clear).child(verify).child(div().text_xs().text_color(muted).child(active_hint)))
+                    .when(!ready, |el| el.child(div().text_xs().text_color(muted).child("请先连接设备，并等当前任务结束")))
+                    .child(div().text_xs().text_color(muted).child("下面 3×3 网格对应纸面上的 9 个工位位置；每格内 1–9 为对应位置从上到下的第几档线（1 最浅，9 最深）。"))
+                    .child(v_flex().gap_2().children(grid_rows))
+                    .child(h_flex().gap_2().justify_end().child(save_manual).child(save)),
+            )
+            .on_ok(|_, _, _| false)
         });
     }
     /// 继续书写 after a drop.
@@ -446,11 +886,23 @@ impl DevicePanel {
                 Notice::AwaitingPen(colour)
             }
             Event::JobEnded { outcome, page, line } => {
+                let local = self.job.is_some_and(|j| j.local_rewrite);
+                let probe = self.job.is_some_and(|j| j.depth_probe);
+                let verify = self.job.is_some_and(|j| j.depth_verify);
                 self.job = None;
+                self.params.update(cx, |p, cx| p.set_busy(false, cx));
                 self.last_end = Some(outcome.clone());
                 match outcome {
-                    JobOutcome::Done => Notice::Info("书写完成".into()),
+                    JobOutcome::Done if verify => Notice::Info("深度校准验证完成，请观察纸面各区域的墨迹深浅".into()),
+                    JobOutcome::Done if probe => Notice::Info("深度校准测试完成，请选择各工位最合适的线".into()),
+                    JobOutcome::Done => Notice::Info(if local { "局部重写完成".into() } else { "书写完成".into() }),
+                    JobOutcome::Stopped if verify => Notice::Warn("已停止深度校准验证，笔已抬起".into()),
+                    JobOutcome::Stopped if probe => Notice::Warn("已停止深度校准测试，笔已抬起".into()),
+                    JobOutcome::Stopped if local => Notice::Warn("已停止局部重写，笔已抬起".into()),
                     JobOutcome::Stopped => Notice::Warn(format!("已停止（第 {} 页，第 {line} 行），笔已抬起", page + 1)),
+                    JobOutcome::Failed(e) if verify => Notice::Error(format!("深度校准验证出错：{e}")),
+                    JobOutcome::Failed(e) if probe => Notice::Error(format!("深度校准测试出错：{e}")),
+                    JobOutcome::Failed(e) if local => Notice::Error(format!("局部重写出错：{e}")),
                     JobOutcome::Failed(e) => Notice::Error(format!("书写出错（第 {} 页，第 {line} 行）：{e}", page + 1)),
                 }
             }
@@ -592,12 +1044,20 @@ impl DevicePanel {
                             .child(h_flex().gap_1().child(cmd("pen-up", "抬笔", || Command::Pen(Pen::Up))).child(cmd("pen-down", "落笔", || Command::Pen(Pen::Down))))
                             .child(h_flex().gap_1().child(cmd("zero", "设为原点", || Command::Zero)).child(cmd("origin", "回原点", || Command::BackOrigin)))
                             .child(
-                                h_flex().gap_1().child(cmd("unlock", "解锁 $X", || Command::Unlock)).child(
+                                h_flex().gap_1().flex_wrap().child(cmd("unlock", "解锁 $X", || Command::Unlock)).child(
                                     Button::new("pen-calib")
                                         .small()
                                         .label("落笔校准…")
+                                        .disabled(!self.is_connected() || self.busy())
                                         .tooltip("画一排深浅不同的线，点选最合适的一条来设定落笔高度")
                                         .on_click(cx.listener(|t, _: &ClickEvent, w, cx| t.open_pen_calibration(w, cx))),
+                                ).child(
+                                    Button::new("depth-calib")
+                                        .small()
+                                        .label("深度校准…")
+                                        .disabled(!self.is_connected() || self.busy())
+                                        .tooltip("3×3 网格测量底板倾斜；换笔后只需重做落笔校准")
+                                        .on_click(cx.listener(|t, _: &ClickEvent, w, cx| t.open_depth_calibration(w, cx))),
                                 ),
                             ),
                     ),
@@ -620,7 +1080,17 @@ impl DevicePanel {
             _ if j.pen.is_some() => format!("等待换笔：{}", j.pen.map(penkaku_core::profile::colour_name).unwrap_or_default()),
             _ => format!(
                 "{} · {}/{} 行 · {pct:.0}%{}",
-                if j.calibration { "落笔校准".to_string() } else { format!("第 {} 页", j.page + 1) },
+                if j.depth_verify {
+                    "深度校准验证".to_string()
+                } else if j.depth_probe {
+                    "深度校准".to_string()
+                } else if j.local_rewrite {
+                    "局部重写".to_string()
+                } else if j.calibration {
+                    "落笔校准".to_string()
+                } else {
+                    format!("第 {} 页", j.page + 1)
+                },
                 j.done,
                 j.total,
                 if j.paused { " · 已暂停" } else { "" }
@@ -781,16 +1251,16 @@ impl DevicePanel {
                 })
                 .collect();
             let (sel_s, name_s, lines_s, panel_s) = (sel.clone(), name.clone(), lines.clone(), panel.clone());
-            let save = Button::new("cmd-save").small().primary().label("添加/保存").on_click(move |_: &ClickEvent, w, cx| {
+            let save_action: crate::SubmitFn = Rc::new(move |w, cx| {
                 let title = name_s.read(cx).value().trim().to_string();
                 let body = command_lines(&lines_s.read(cx).value());
                 if title.is_empty() {
                     w.push_notification(Notification::warning("请输入按钮名称"), cx);
-                    return;
+                    return false;
                 }
                 if body.is_empty() {
                     w.push_notification(Notification::warning("请输入按钮命令"), cx);
-                    return;
+                    return false;
                 }
                 let mut cmds = cx.global::<AppState>().settings.device.custom_commands.clone();
                 let cmd = CustomCommand { name: title, lines: body.join("\n") };
@@ -807,6 +1277,11 @@ impl DevicePanel {
                 sel_s.set(Some(at));
                 store_custom_commands(&panel_s, cmds, cx);
                 w.push_notification(Notification::success("已保存"), cx);
+                true
+            });
+            let save_btn = save_action.clone();
+            let save = Button::new("cmd-save").small().primary().label("添加/保存").on_click(move |_: &ClickEvent, w, cx| {
+                save_btn(w, cx);
             });
             let (sel_d, name_d, lines_d, panel_d) = (sel.clone(), name.clone(), lines.clone(), panel.clone());
             let del = Button::new("cmd-delete").small().danger().label("删除").disabled(cur.is_none()).on_click(move |_: &ClickEvent, w, cx| {
@@ -826,6 +1301,7 @@ impl DevicePanel {
                 cx.refresh_windows();
             });
             let close = Button::new("cmd-close").small().label("关闭").on_click(|_: &ClickEvent, w, cx| w.close_dialog(cx));
+            let save_ok = save_action.clone();
             d.title("自定义命令").w(px(460.)).child(
                 v_flex()
                     .gap_3()
@@ -835,6 +1311,10 @@ impl DevicePanel {
                     .child(v_flex().gap_1().child(div().text_sm().child("按钮命令")).child(Textarea::new(&lines))),
             )
             .footer(h_flex().gap_2().justify_end().child(del).child(new).child(save).child(close))
+            .on_ok(move |_, w, cx| {
+                save_ok(w, cx);
+                false
+            })
         });
     }
 }

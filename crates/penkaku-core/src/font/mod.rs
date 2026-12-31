@@ -45,19 +45,33 @@ impl Font {
     /// Arrows the font lacks, drawn with its own strokes so text cleaned for handwriting
     /// (`->` → `→`) writes in the font's hand instead of a missing box: `→` is its `-` stretched
     /// to an arrow's length with its `>` on the right end, `⇒` uses `=`, `←` / `⇐` put `<` on the
-    /// left, `↔` / `⇔` both. A one-stroke shaft runs on into the head without lifting the pen
-    /// (连笔), as a hand writes an arrow. Arrows the font has, or whose parts it lacks, are left
-    /// alone. Returns the arrows it made.
+    /// left, `↔` / `⇔` both. Long arrows (`⟶ ⟵ ⟷ ⟸ ⟹ ⟺`) are the same with a longer shaft.
+    /// A one-stroke shaft runs on into the head without lifting the pen (连笔), as a hand writes
+    /// an arrow. Arrows the font has, or whose parts it lacks, are left alone. Returns the
+    /// arrows it made.
     pub fn compose_arrows(&mut self) -> Vec<char> {
         // Shaft length: at least this many times the head's width (a `-` alone is often short).
-        const SHAFT_PER_HEAD: f32 = 2.0;
+        const SHORT_PER_HEAD: f32 = 2.0;
+        const LONG_PER_HEAD: f32 = 4.0;
         // Room on each side of a stretched arrow, in head widths, so it does not touch its
         // neighbours.
         const SIDE_PER_HEAD: f32 = 0.25;
-        const ARROWS: [(char, char, bool, bool); 6] =
-            [('→', '-', false, true), ('←', '-', true, false), ('↔', '-', true, true), ('⇒', '=', false, true), ('⇐', '=', true, false), ('⇔', '=', true, true)];
+        const ARROWS: [(char, char, bool, bool, f32); 12] = [
+            ('→', '-', false, true, SHORT_PER_HEAD),
+            ('←', '-', true, false, SHORT_PER_HEAD),
+            ('↔', '-', true, true, SHORT_PER_HEAD),
+            ('⟶', '-', false, true, LONG_PER_HEAD),
+            ('⟵', '-', true, false, LONG_PER_HEAD),
+            ('⟷', '-', true, true, LONG_PER_HEAD),
+            ('⇒', '=', false, true, SHORT_PER_HEAD),
+            ('⇐', '=', true, false, SHORT_PER_HEAD),
+            ('⇔', '=', true, true, SHORT_PER_HEAD),
+            ('⟹', '=', false, true, LONG_PER_HEAD),
+            ('⟸', '=', true, false, LONG_PER_HEAD),
+            ('⟺', '=', true, true, LONG_PER_HEAD),
+        ];
         let mut made = Vec::new();
-        for (arrow, shaft, left, right) in ARROWS {
+        for (arrow, shaft, left, right, per_head) in ARROWS {
             if self.glyphs.contains_key(&arrow) {
                 continue;
             }
@@ -67,7 +81,7 @@ impl Font {
             let head_w = [lt, gt].iter().filter_map(|g| bounds(&g.strokes)).map(|b| b.2 - b.0).fold(0.0, f32::max);
             // A short shaft is stretched to `len` and moved right by `side`; the arrow then runs
             // `a..b` and the advance grows by the stretch plus room on both sides.
-            let len = (x1 - x0).max(head_w * SHAFT_PER_HEAD);
+            let len = (x1 - x0).max(head_w * per_head);
             let side = if len > x1 - x0 { head_w * SIDE_PER_HEAD } else { 0.0 };
             let k = if x1 > x0 { len / (x1 - x0) } else { 1.0 };
             let (a, b) = (x0 + side, x0 + side + len);
@@ -126,6 +140,69 @@ impl Font {
         }
         Ok(Font { glyphs })
     }
+}
+
+/// An arrow replacing the ASCII source described by `span`, keeping the source's span and
+/// advance: pieces are the source's `<` / `>` heads and `shaft` copies of `-` or `=`, with
+/// `gap` glyph units between consecutive source chars (字距 / 随机间距). The source's own
+/// strokes set the head sizes and stroke weight; its shaft is stretched to the same ink span.
+pub(crate) fn spanned_arrow(font: &(impl fontset::Glyphs + ?Sized), id: u64, span: crate::layout::ArrowSpan, gap: f32) -> Option<Glyph> {
+    let shaft = font.glyph(if span.double { '=' } else { '-' }, id)?;
+    let left = span.left.then(|| font.glyph('<', id)).flatten();
+    let right = span.right.then(|| font.glyph('>', id)).flatten();
+    if (span.left && left.is_none()) || (span.right && right.is_none()) {
+        return None;
+    }
+    let (sx0, sy0, sx1, sy1) = bounds(&shaft.strokes)?;
+    let mutate = |g: &Glyph, at: f32, min: &mut f32, max: &mut f32| {
+        if let Some((x0, _, x1, _)) = bounds(&g.strokes) {
+            *min = min.min(at + x0);
+            *max = max.max(at + x1);
+        }
+    };
+    let mut cursor = 0.0f32;
+    let mut ink = (f32::INFINITY, f32::NEG_INFINITY);
+    let mut first = true;
+    for (g, n) in [(left, 1), (Some(shaft), span.shaft.max(1)), (right, 1)] {
+        let Some(g) = g else { continue };
+        for _ in 0..n {
+            if !first {
+                cursor += gap;
+            }
+            first = false;
+            mutate(g, cursor, &mut ink.0, &mut ink.1);
+            cursor += g.advance;
+        }
+    }
+    if !ink.0.is_finite() || !ink.1.is_finite() {
+        return None;
+    }
+    let (a, b) = ink;
+    let nat = sx1 - sx0;
+    let k = if nat.abs() > 1e-6 { (b - a).max(1e-4) / nat } else { 1.0 };
+    let mid = (sy0 + sy1) / 2.0;
+    let mut shafts: Vec<Vec<Point>> = shaft.strokes.iter().map(|st| st.iter().map(|&(x, y)| (a + (x - sx0) * k, y)).collect()).collect();
+    let joined = shafts.len() == 1;
+    if joined && shafts[0].first().map(|p| p.0) > shafts[0].last().map(|p| p.0) {
+        shafts[0].reverse();
+    }
+    let place = |g: &Glyph, at_left: bool| -> Vec<Vec<Point>> {
+        let Some((hx0, hy0, hx1, hy1)) = bounds(&g.strokes) else { return Vec::new() };
+        let dx = if at_left { a - hx0 } else { b - hx1 };
+        let dy = mid - (hy0 + hy1) / 2.0;
+        g.strokes.iter().map(|st| st.iter().map(|&(x, y)| (x + dx, y + dy)).collect()).collect()
+    };
+    let mut heads = Vec::new();
+    if let Some(g) = right {
+        let h = place(g, false);
+        heads.extend(if joined { join_head(&mut shafts[0], h, false) } else { h });
+    }
+    if let Some(g) = left {
+        let h = place(g, true);
+        heads.extend(if joined { join_head(&mut shafts[0], h, true) } else { h });
+    }
+    shafts.extend(heads);
+    Some(Glyph { advance: cursor, strokes: shafts })
 }
 
 /// Run the left-to-right `shaft` on into an arrow `head` (连笔): the head stroke through its tip
@@ -258,19 +335,23 @@ mod tests {
                 ('⇒', g(9.0, vec![])),
             ]),
         };
-        assert_eq!(font.compose_arrows(), vec!['→', '←', '↔']);
+        assert_eq!(font.compose_arrows(), vec!['→', '←', '↔', '⟶', '⟵', '⟷']);
         // `→`: the 3-long shaft stretched to two head widths (4) and moved 0.5 right; `>` sits
         // with its tip on the shaft's right end, centred on it, and the shaft runs on into its
         // lower arm in one stroke (连笔). The advance grows by 1 + 2 × 0.5.
         let r = font.get('→').unwrap();
         assert_eq!(r.advance, 6.0);
         assert_eq!(r.strokes, vec![vec![(0.5, 4.0), (4.5, 4.0), (2.5, 5.0)], vec![(2.5, 3.0), (4.5, 4.0)]]);
+        // Long arrows stretch the shaft to four head widths (8): advance 4 + 5 + 1 = 10.
+        let lr = font.get('⟶').unwrap();
+        assert_eq!(lr.advance, 10.0);
+        assert_eq!(lr.strokes[0][0], (0.5, 4.0));
         // `←`: the upper arm of `<` runs into the tip and on along the shaft.
         assert_eq!(font.get('←').unwrap().strokes, vec![vec![(2.5, 3.0), (0.5, 4.0), (4.5, 4.0)], vec![(0.5, 4.0), (2.5, 5.0)]]);
         // `↔`: one stroke from the left arm through the shaft into the right arm, plus two arms.
         assert_eq!(font.get('↔').unwrap().strokes.len(), 3);
-        // The font's own `⇒` stays; `=` is missing, so no `⇐` / `⇔`.
+        // The font's own `⇒` stays; `=` is missing, so no double arrows (short or long).
         assert_eq!(font.get('⇒').unwrap().advance, 9.0);
-        assert!(font.get('⇐').is_none() && font.get('⇔').is_none());
+        assert!(['⇐', '⇔', '⟸', '⟹', '⟺'].iter().all(|c| font.get(*c).is_none()));
     }
 }

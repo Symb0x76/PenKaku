@@ -1,6 +1,8 @@
 //! 插入 表格 / 流程图: the ribbon groups and their dialogs. Tables and flowcharts sit in the text
 //! and the pen draws their lines (see `penkaku_core::layout::Block`).
 
+use std::rc::Rc;
+
 use penkaku_core::diagram::mermaid;
 use penkaku_doc::edit::TABLE_WIDTH;
 use penkaku_doc::model::Block;
@@ -106,20 +108,27 @@ pub fn open_table_dialog(view: Entity<DocView>, window: &mut Window, cx: &mut Ap
                 None => n,
             }))
         };
-        let (view, rows_s, cols_s, wide_s) = (view.clone(), rows.clone(), cols.clone(), wide.clone());
-        let ok = Button::new("tbl-ok").small().primary().label("插入").on_click(move |_: &ClickEvent, w, cx| {
+        let (rows_s, cols_s, wide_s) = (rows.clone(), cols.clone(), wide.clone());
+        let (view_s, view_btn, view_ok) = (view.clone(), view.clone(), view.clone());
+        let submit: crate::SubmitFn = Rc::new(move |w, cx| {
             let num = |s: &Entity<InputState>, lo: f32, hi: f32| s.read(cx).value().trim().parse::<f32>().ok().filter(|v| (lo..=hi).contains(v));
             let (Some(r), Some(c), Some(wd)) = (num(&rows_s, 1.0, 50.0), num(&cols_s, 1.0, 10.0), num(&wide_s, 10.0, 1000.0)) else {
                 w.push_notification(Notification::warning("行数 1–50，列数 1–10，宽度 10–1000 mm"), cx);
-                return;
+                return false;
             };
-            view.update(cx, |v, cx| v.edit_doc(|d| {
+            view_s.update(cx, |v, cx| v.edit_doc(|d| {
                 d.insert_table(r as usize, c as usize, wd);
                 true
             }, cx));
-            w.close_dialog(cx);
-            let focus = view.read(cx).focus_handle(cx);
-            w.focus(&focus, cx);
+            true
+        });
+        let submit_btn = submit.clone();
+        let ok = Button::new("tbl-ok").small().primary().label("插入").on_click(move |_: &ClickEvent, w, cx| {
+            if submit_btn(w, cx) {
+                w.close_dialog(cx);
+                let focus = view_btn.read(cx).focus_handle(cx);
+                w.focus(&focus, cx);
+            }
         });
         let cancel = Button::new("tbl-cancel").small().label("取消").on_click(|_: &ClickEvent, w, cx| w.close_dialog(cx));
         d.title("插入表格")
@@ -133,6 +142,14 @@ pub fn open_table_dialog(view: Entity<DocView>, window: &mut Window, cx: &mut Ap
                     .child(div().text_xs().text_color(muted).child("各列等宽；表格线和文字都由笔写出，跟随「手写」效果。")),
             )
             .footer(h_flex().gap_2().justify_end().child(cancel).child(ok))
+            .on_ok(move |_, w, cx| {
+                if submit(w, cx) {
+                    w.close_dialog(cx);
+                    let focus = view_ok.read(cx).focus_handle(cx);
+                    w.focus(&focus, cx);
+                }
+                false
+            })
     });
 }
 
@@ -145,24 +162,30 @@ pub fn open_diagram_dialog(view: Entity<DocView>, edit: Option<(usize, String)>,
     let title = if edit.is_some() { "编辑流程图" } else { "插入流程图" };
     window.open_dialog(cx, move |d, _w, cx| {
         let muted = cx.theme().muted_foreground;
-        let (view, text_s) = (view.clone(), text.clone());
+        let (text_s, view_s, view_btn, view_ok) = (text.clone(), view.clone(), view.clone(), view.clone());
         let at = edit.as_ref().map(|e| e.0);
-        let ok = Button::new("fc-ok").small().primary().label(if at.is_some() { "确定" } else { "插入" }).on_click(move |_: &ClickEvent, w, cx| {
+        let submit: crate::SubmitFn = Rc::new(move |w, cx| {
             let source = text_s.read(cx).value().to_string();
             if let Err(e) = mermaid::parse(&source) {
                 w.push_notification(Notification::warning(format!("流程图有误：{e}")), cx);
-                return;
+                return false;
             }
-            view.update(cx, |v, cx| v.edit_doc(|d| {
+            view_s.update(cx, |v, cx| v.edit_doc(|d| {
                 match at {
                     Some(k) => d.set_block(k, Block::Diagram { source }),
                     None => d.insert_diagram(&source),
                 }
                 true
             }, cx));
-            w.close_dialog(cx);
-            let focus = view.read(cx).focus_handle(cx);
-            w.focus(&focus, cx);
+            true
+        });
+        let submit_btn = submit.clone();
+        let ok = Button::new("fc-ok").small().primary().label(if at.is_some() { "确定" } else { "插入" }).on_click(move |_: &ClickEvent, w, cx| {
+            if submit_btn(w, cx) {
+                w.close_dialog(cx);
+                let focus = view_btn.read(cx).focus_handle(cx);
+                w.focus(&focus, cx);
+            }
         });
         let cancel = Button::new("fc-cancel").small().label("取消").on_click(|_: &ClickEvent, w, cx| w.close_dialog(cx));
         d.title(title)
@@ -176,5 +199,13 @@ pub fn open_diagram_dialog(view: Entity<DocView>, edit: Option<(usize, String)>,
                     .child(Textarea::new(&text)),
             )
             .footer(h_flex().gap_2().justify_end().child(cancel).child(ok))
+            .on_ok(move |_, w, cx| {
+                if submit(w, cx) {
+                    w.close_dialog(cx);
+                    let focus = view_ok.read(cx).focus_handle(cx);
+                    w.focus(&focus, cx);
+                }
+                false
+            })
     });
 }

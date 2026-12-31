@@ -66,6 +66,8 @@ gpui_kit::assets::icon_assets!(
         ListFilter,
         FileDigit,
         Moon,
+        Monitor,
+        X,
         Scaling,
         Spline,
         TextWrap,

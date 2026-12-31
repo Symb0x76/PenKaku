@@ -10,7 +10,7 @@
 use std::ops::Range;
 
 use penkaku_core::handwriting::is_cjk;
-use penkaku_core::layout::CELL_BREAK;
+use penkaku_core::layout::{ArrowSpan, CELL_BREAK};
 
 use crate::model::{Tuning, Align, Attrs, CharStyle, Command, Document, Para};
 
@@ -234,12 +234,12 @@ impl EditDoc {
     }
 
     /// How many undo steps there are, to pass to [`Self::fold_undo_since`] later.
-    pub(crate) fn undo_mark(&self) -> usize {
+    pub fn undo_mark(&self) -> usize {
         self.undo.len()
     }
 
     /// Fold the undo steps opened since `mark` into one, so several edits undo at once.
-    pub(crate) fn fold_undo_since(&mut self, mark: usize) {
+    pub fn fold_undo_since(&mut self, mark: usize) {
         if mark >= self.undo.len() {
             return;
         }
@@ -274,6 +274,46 @@ impl EditDoc {
         self.caret = start + n;
         self.anchor = None;
         start..start + n
+    }
+
+    /// Replace `range` with `text` carrying explicit `attrs` (used by 箭头写成一笔 to keep the
+    /// source arrow's span on the character). Leaves the caret after the insertion.
+    pub(crate) fn splice_attrs(&mut self, range: Range<usize>, text: &str, attrs: Attrs) -> Range<usize> {
+        let new = self.doc.new_chars(text, &attrs);
+        let n = new.len();
+        let start = range.start;
+        if !(range.is_empty() && n == 0) {
+            let cmd = self.doc.splice_cmd(range, new);
+            self.exec(cmd);
+        }
+        self.caret = start + n;
+        self.anchor = None;
+        start..start + n
+    }
+
+    /// Replace each ASCII arrow range with its arrow char plus `ArrowSpan` metadata, one undo
+    /// step; returns how many arrows were replaced. Ranges are sorted and from the same text.
+    pub(crate) fn replace_arrows_spanned(&mut self, hits: Vec<(Range<usize>, char, ArrowSpan)>) -> usize {
+        if hits.is_empty() {
+            return 0;
+        }
+        self.checkpoint(LastEdit::None);
+        let caret = self.caret;
+        let mut shift = 0isize;
+        let n = hits.len();
+        for (r, arrow, span) in hits {
+            let start = (r.start as isize + shift) as usize;
+            let end = (r.end as isize + shift) as usize;
+            let mut attrs = self.doc.attrs_at(start);
+            let mut t = attrs.tuning.unwrap_or_default();
+            t.arrow = Some(span);
+            attrs.tuning = Some(t);
+            self.splice_attrs(start..end, &arrow.to_string(), attrs);
+            shift += 1 - r.len() as isize;
+        }
+        self.caret = caret.min(self.len());
+        self.marked = None;
+        n
     }
 
     /// Type or paste `text` over the selection (or at the caret).
@@ -401,6 +441,109 @@ impl EditDoc {
         self.exec(Command::SetAttrs { at: sel.start, attrs });
     }
 
+    /// Like [`Self::set_attrs`], but also pins every unselected char that inherits the document
+    /// default size (`size_pt == None`) to `old_default_pt` in the same undo step. Used when a
+    /// selection edit also becomes the new document default, so plain text elsewhere keeps its
+    /// current size instead of resizing.
+    pub fn set_attrs_keeping_default(&mut self, old_default_pt: f32, f: impl Fn(&mut Attrs)) {
+        let sel = self.selection();
+        if sel.is_empty() {
+            return;
+        }
+        self.checkpoint(LastEdit::None);
+        let attrs = (0..self.len())
+            .map(|i| {
+                let mut a = self.doc.attrs(i).clone();
+                if sel.contains(&i) {
+                    f(&mut a);
+                } else if a.size_pt.is_none() {
+                    a.size_pt = Some(old_default_pt);
+                }
+                a
+            })
+            .collect();
+        self.exec(Command::SetAttrs { at: 0, attrs });
+    }
+
+    /// 表格挤行/均衡 as one undo step: shrink each range's chars by its factor (applied to their
+    /// current effective size; never enlarged) and insert a line break at each `breaks` index
+    /// (indices in the pre-edit text). `base_pt` is the default size for chars without one.
+    /// Returns `(ranges shrunk, breaks inserted)`.
+    pub fn apply_table_fixes(&mut self, edits: &[(Range<usize>, f32)], breaks: &[usize], base_pt: f32) -> (usize, usize) {
+        let mut factors: Vec<Option<f32>> = vec![None; self.len()];
+        let mut ranges = 0;
+        for (r, factor) in edits {
+            let s = r.start.min(self.len())..r.end.min(self.len());
+            if s.is_empty() || !factor.is_finite() || *factor <= 0.0 || *factor >= 1.0 - 1e-4 {
+                continue;
+            }
+            for i in s {
+                factors[i] = Some(*factor);
+            }
+            ranges += 1;
+        }
+        let mut bs: Vec<usize> = breaks.iter().copied().filter(|&at| at <= self.len()).collect();
+        bs.sort_unstable_by(|a, b| b.cmp(a));
+        bs.dedup();
+        if ranges == 0 && bs.is_empty() {
+            return (0, 0);
+        }
+        self.checkpoint(LastEdit::None);
+        if ranges > 0 {
+            let first = factors.iter().position(|f| f.is_some()).expect("one range");
+            let last = factors.iter().rposition(|f| f.is_some()).expect("one range");
+            let attrs = (first..=last)
+                .map(|i| {
+                    let mut a = self.doc.attrs(i).clone();
+                    if let Some(factor) = factors[i] {
+                        let old = a.size_pt.unwrap_or(base_pt).max(1.0);
+                        // Round down to 0.01 pt so the fitted layout stays fitting.
+                        let pt = ((old * factor * 100.0).floor() / 100.0).max(1.0);
+                        a.size_pt = Some(pt.min(old));
+                    }
+                    a
+                })
+                .collect();
+            self.exec(Command::SetAttrs { at: first, attrs });
+        }
+        let n_breaks = bs.len();
+        if n_breaks > 0 {
+            let caret = self.caret;
+            for at in bs {
+                self.splice(at..at, "\n");
+            }
+            self.caret = caret.min(self.len());
+            self.anchor = None;
+            self.marked = None;
+        }
+        (ranges, n_breaks)
+    }
+
+    /// Like [`Self::set_attrs`], but pins unselected chars inheriting the document's default font
+    /// (`font == None`) to `old_default_font` in the same undo step, so changing the default font
+    /// afterwards does not re-font text elsewhere.
+    pub fn set_attrs_keeping_font(&mut self, old_default_font: Option<&str>, f: impl Fn(&mut Attrs)) {
+        let sel = self.selection();
+        if sel.is_empty() {
+            return;
+        }
+        self.checkpoint(LastEdit::None);
+        let attrs = (0..self.len())
+            .map(|i| {
+                let mut a = self.doc.attrs(i).clone();
+                if sel.contains(&i) {
+                    f(&mut a);
+                } else if a.font.is_none()
+                    && let Some(name) = old_default_font
+                {
+                    a.font = Some(name.to_string());
+                }
+                a
+            })
+            .collect();
+        self.exec(Command::SetAttrs { at: 0, attrs });
+    }
+
     /// One property of the selected chars when they all share it (`None` when they differ: the
     /// ribbon shows it blank). Without a selection, the property new text at the caret takes.
     pub fn common<T: PartialEq>(&self, f: impl Fn(&Attrs) -> T) -> Option<T> {
@@ -423,6 +566,32 @@ impl EditDoc {
     /// and 字符微调 stay).
     pub fn clear_format(&mut self) {
         self.set_attrs(|a| *a = a.cleared());
+    }
+
+    /// 将全文统一为正文: clear character formats (font, size, tilt, underline, strike, script,
+    /// title, baseline) on every char, regardless of selection; keeps pen colour / 轻重, 合并内容,
+    /// 字符微调 (including arrow spans) and objects. One undo step; returns chars changed.
+    pub fn unify_body_text(&mut self) -> usize {
+        let n = self.len();
+        if n == 0 {
+            return 0;
+        }
+        let mut attrs = Vec::with_capacity(n);
+        let mut changed = 0;
+        for i in 0..n {
+            let old = self.doc.attrs(i);
+            let new = old.cleared();
+            if new != *old {
+                changed += 1;
+            }
+            attrs.push(new);
+        }
+        if changed == 0 {
+            return 0;
+        }
+        self.checkpoint(LastEdit::None);
+        self.exec(Command::SetAttrs { at: 0, attrs });
+        changed
     }
 
     /// 格式刷: give the selection `src`'s character formats.
@@ -725,6 +894,75 @@ mod tests {
         assert!(d.undo());
         assert_eq!(d.tunings()[0].map(|t| t.dx_mm), Some(1.0));
         assert_eq!(d.tunings()[2..], [None, None]);
+    }
+
+    #[test]
+    fn attrs_keeping_default_freezes_plain_chars_in_the_same_undo_step() {
+        let mut d = EditDoc::from_text("ab");
+        d.select_range(0..1);
+        d.set_attrs_keeping_default(20.0, |a| a.size_pt = Some(30.0));
+        let sizes: Vec<_> = (0..2).map(|i| d.document().attrs(i).size_pt).collect();
+        assert_eq!(sizes, vec![Some(30.0), Some(20.0)]);
+        assert!(d.undo());
+        assert!(d.document().attrs(0).size_pt.is_none() && d.document().attrs(1).size_pt.is_none());
+    }
+
+    #[test]
+    fn apply_table_fixes_shrinks_and_breaks_in_one_undo_step() {
+        let mut d = EditDoc::from_text("甲乙丙丁戊");
+        assert_eq!(d.apply_table_fixes(&[(0..2, 0.8)], &[3], 20.0), (1, 1));
+        assert_eq!(d.text(), "甲乙丙\n丁戊");
+        let pt = d.document().attrs(0).size_pt.unwrap();
+        assert!(pt <= 16.0 && pt > 15.9, "{pt}");
+        assert!(d.document().attrs(2).size_pt.is_none());
+        assert!(d.undo());
+        assert_eq!(d.text(), "甲乙丙丁戊");
+        assert!((0..5).all(|i| d.document().attrs(i).size_pt.is_none()));
+        assert!(!d.undo());
+        // Never enlarges and ignores non-shrinking factors.
+        let mut d = EditDoc::from_text("甲乙");
+        assert_eq!(d.apply_table_fixes(&[(0..2, 1.0)], &[], 20.0), (0, 0));
+        assert!((0..2).all(|i| d.document().attrs(i).size_pt.is_none()));
+    }
+
+    #[test]
+    fn unify_body_text_clears_formats_but_keeps_pen_and_objects() {
+        let mut d = EditDoc::from_text("甲乙丙");
+        d.select_range(0..1);
+        d.set_attrs(|a| {
+            a.font = Some("楷体".into());
+            a.size_pt = Some(30.0);
+            a.title = true;
+            a.tilt = 1;
+            a.underline = true;
+            a.strike = true;
+            a.script = crate::model::Script::Super;
+            a.v_offset = Some(0.5);
+            a.colour = Some([1, 2, 3]);
+            a.weight = 1;
+            a.combine_next = true;
+            a.tuning = Some(Tuning { dx_mm: 0.2, reroll: 1, ..Default::default() });
+        });
+        let n = d.unify_body_text();
+        assert_eq!(n, 1);
+        let a = d.document().attrs(0);
+        assert_eq!((a.font.as_deref(), a.size_pt, a.title, a.tilt, a.underline, a.strike, a.script, a.v_offset), (None, None, false, 0, false, false, crate::model::Script::None, None));
+        assert_eq!((a.colour, a.weight, a.combine_next), (Some([1, 2, 3]), 1, true));
+        assert_eq!(a.tuning.unwrap().dx_mm, 0.2);
+        assert_eq!(d.unify_body_text(), 0, "already body");
+        assert!(d.undo());
+        assert!(d.document().attrs(0).title);
+    }
+
+    #[test]
+    fn attrs_keeping_font_freezes_plain_fonts_in_the_same_undo_step() {
+        let mut d = EditDoc::from_text("ab");
+        d.select_range(0..1);
+        d.set_attrs_keeping_font(Some("OldFont"), |a| a.font = Some("NewFont".into()));
+        let fonts: Vec<_> = (0..2).map(|i| d.document().attrs(i).font.clone()).collect();
+        assert_eq!(fonts, vec![Some("NewFont".into()), Some("OldFont".into())]);
+        assert!(d.undo());
+        assert!(d.document().attrs(0).font.is_none() && d.document().attrs(1).font.is_none());
     }
 
     #[test]

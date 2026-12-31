@@ -8,46 +8,212 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, Selectable as _, Sizable as _, Theme, ThemeMode, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use penkaku_core::config::ThemePreference;
 
 /// Ribbon card height (controls + group caption).
 pub const RIBBON_H: f32 = 100.0;
 /// Custom title bar height (Word draws its own caption with the quick access toolbar).
 pub const TITLE_H: f32 = 36.0;
 
-/// Switch light/dark and re-apply the Word-blue accent (the stock theme's primary is black).
+/// Label of the 外观 choices.
+pub fn theme_pref_label(pref: ThemePreference) -> &'static str {
+    match pref {
+        ThemePreference::System => "跟随系统",
+        ThemePreference::Light => "浅色",
+        ThemePreference::Dark => "深色",
+    }
+}
+
+/// Resolve 跟随系统 against the OS appearance and apply it. Keeps the native window chrome in
+/// step on platforms that support forcing it (macOS), and leaves it to the system otherwise.
+pub fn apply_theme(pref: ThemePreference, window: Option<&mut Window>, cx: &mut App) {
+    let appearance = match window.as_ref() {
+        Some(window) => window.appearance(),
+        None => cx.window_appearance(),
+    };
+    let dark = match pref {
+        ThemePreference::System => matches!(appearance, WindowAppearance::Dark | WindowAppearance::VibrantDark),
+        ThemePreference::Light => false,
+        ThemePreference::Dark => true,
+    };
+    cx.set_window_appearance(match pref {
+        ThemePreference::System => None,
+        ThemePreference::Light => Some(WindowAppearance::Light),
+        ThemePreference::Dark => Some(WindowAppearance::Dark),
+    });
+    set_theme(dark, window, cx);
+}
+
+/// Switch light/dark and install the app palette. `Theme::update` projects every colour onto
+/// the component tokens and the Base layer (scrollbars, resize handles) so surfaces, text,
+/// hover states and the Word-blue accent stay consistent in both modes.
 pub fn set_theme(dark: bool, window: Option<&mut Window>, cx: &mut App) {
     Theme::change(if dark { ThemeMode::Dark } else { ThemeMode::Light }, window, cx);
-    let t = Theme::global_mut(cx);
-    // Word's ribbon blue #2B579A (lighter on dark backgrounds).
+    Theme::update(cx, |t| {
+        if dark {
+            dark_palette(t);
+        } else {
+            light_palette(t);
+        }
+        // Toasts sit above the status bar, so they never cover the ribbon's right-hand groups.
+        t.notification.placement = Anchor::BottomRight;
+        t.notification.margins.bottom = px(24. + 12.);
+    });
+}
+
+/// Word blue #2B579A in the light theme, lightened on dark surfaces.
+fn accent_blue(dark: bool) -> (Hsla, Hsla, Hsla) {
     let (h, s) = (215.0 / 360.0, 0.56);
     if dark {
-        (t.primary, t.primary_hover, t.primary_active) = (hsla(h, s, 0.52, 1.0), hsla(h, s, 0.58, 1.0), hsla(h, s, 0.46, 1.0));
+        (hsla(h, s, 0.52, 1.0), hsla(h, s, 0.58, 1.0), hsla(h, s, 0.46, 1.0))
     } else {
-        (t.primary, t.primary_hover, t.primary_active) = (hsla(h, s, 0.39, 1.0), hsla(h, s, 0.45, 1.0), hsla(h, s, 0.33, 1.0));
+        (hsla(h, s, 0.39, 1.0), hsla(h, s, 0.45, 1.0), hsla(h, s, 0.33, 1.0))
     }
+}
+
+fn light_palette(t: &mut Theme) {
+    let h = 215.0 / 360.0;
+    let (blue, blue_hover, blue_active) = accent_blue(false);
+    t.primary = blue;
+    t.primary_hover = blue_hover;
+    t.primary_active = blue_active;
     t.primary_foreground = gpui_kit::white();
-    // Buttons paint from the resolved token set, so update both the colours and the tokens.
-    (t.button_primary, t.button_primary_hover, t.button_primary_active) = (t.primary, t.primary_hover, t.primary_active);
+    t.button_primary = blue;
+    t.button_primary_hover = blue_hover;
+    t.button_primary_active = blue_active;
     t.button_primary_foreground = gpui_kit::white();
-    (t.tokens.button_primary, t.tokens.button_primary_hover, t.tokens.button_primary_active) =
-        (t.primary.into(), t.primary_hover.into(), t.primary_active.into());
-    t.tokens.button_primary_foreground = gpui_kit::white().into();
-    // Checkboxes and other controls paint from `tokens.primary` (black in the stock theme).
-    (t.tokens.primary, t.tokens.primary_hover, t.tokens.primary_active, t.tokens.primary_foreground) =
-        (t.primary.into(), t.primary_hover.into(), t.primary_active.into(), gpui_kit::white().into());
-    // The stock ghost hover (`accent`) and selected (`secondary_active`) washes are ~4% grey,
-    // nearly invisible on the white ribbon card. Word shows a grey hover and a light-blue "on"
-    // fill for toggles, so deepen both (ghost buttons stay borderless at rest, as designed).
-    let (hover, on) = if dark {
-        (hsla(0., 0., 1., 0.10), hsla(h, 0.45, 0.34, 1.0))
-    } else {
-        (hsla(0., 0., 0., 0.07), hsla(h, 0.62, 0.88, 1.0))
-    };
-    (t.accent, t.secondary_active) = (hover, on);
-    (t.tokens.accent, t.tokens.secondary_active) = (hover.into(), on.into());
-    // Toasts sit above the status bar, so they never cover the ribbon's right-hand groups.
-    t.notification.placement = Anchor::BottomRight;
-    t.notification.margins.bottom = px(24. + 12.);
+    // Ghost hover and toggle "on" fill need more weight on a white card than the stock washes.
+    t.accent = hsla(0., 0., 0., 0.07);
+    t.accent_foreground = t.foreground;
+    t.secondary_active = hsla(h, 0.62, 0.88, 1.0);
+    t.button_secondary_active = t.secondary_active;
+    t.scrollbar_thumb = hsla(0., 0., 0.45, 0.72);
+    t.scrollbar_thumb_hover = hsla(0., 0., 0.30, 0.85);
+    t.slider_bar = blue;
+    t.slider_thumb = gpui_kit::white();
+    t.caret = blue;
+}
+
+fn dark_palette(t: &mut Theme) {
+    let h = 215.0 / 360.0;
+    let (blue, blue_hover, blue_active) = accent_blue(true);
+    let blue_soft = hsla(h, 0.45, 0.30, 1.0);
+    let fg = hsla(0., 0., 0.96, 1.0);
+    let muted_fg = hsla(0., 0., 0.68, 1.0);
+    let bg = hsla(0., 0., 0.12, 1.0);
+    let popover = hsla(0., 0., 0.17, 1.0);
+    let muted = hsla(0., 0., 0.16, 1.0);
+    let secondary = hsla(0., 0., 0.25, 1.0);
+    let secondary_hover = hsla(0., 0., 0.29, 1.0);
+    let border = hsla(0., 0., 0.30, 1.0);
+    let input = hsla(0., 0., 0.34, 1.0);
+    let ink = hsla(0., 0., 0.08, 1.0);
+    let red = hsla(0., 0.72, 0.64, 1.0);
+    let green = hsla(142.0 / 360.0, 0.60, 0.55, 1.0);
+    let amber = hsla(38.0 / 360.0, 0.92, 0.60, 1.0);
+    let cyan = hsla(199.0 / 360.0, 0.80, 0.60, 1.0);
+    let transparent = t.transparent;
+
+    // Surfaces: one coherent neutral grey ramp instead of near-black panels between grey chrome.
+    t.background = bg;
+    t.foreground = fg;
+    t.muted = muted;
+    t.muted_foreground = muted_fg;
+    t.popover = popover;
+    t.popover_foreground = fg;
+    t.border = border;
+    t.input = input;
+    t.ring = blue;
+    t.caret = blue;
+    t.group_box = muted;
+    t.group_box_foreground = fg;
+    t.secondary = secondary;
+    t.secondary_hover = secondary_hover;
+    t.secondary_active = blue_soft;
+    t.secondary_foreground = fg;
+    t.accent = hsla(0., 0., 1., 0.10);
+    t.accent_foreground = fg;
+
+    // Accent and buttons.
+    t.primary = blue;
+    t.primary_hover = blue_hover;
+    t.primary_active = blue_active;
+    t.primary_foreground = gpui_kit::white();
+    t.button_primary = blue;
+    t.button_primary_hover = blue_hover;
+    t.button_primary_active = blue_active;
+    t.button_primary_foreground = gpui_kit::white();
+    t.button_secondary = secondary;
+    t.button_secondary_hover = secondary_hover;
+    t.button_secondary_active = blue_soft;
+    t.button_secondary_foreground = fg;
+    t.selection = hsla(h, 0.72, 0.45, 1.0);
+
+    // Status colours: bright enough for text/icons on dark, with readable soft buttons and tags.
+    t.danger = red;
+    t.danger_hover = hsla(0., 0.72, 0.70, 1.0);
+    t.danger_active = hsla(0., 0.70, 0.55, 1.0);
+    t.danger_foreground = gpui_kit::white();
+    t.button_danger = red.opacity(0.18);
+    t.button_danger_hover = red.opacity(0.28);
+    t.button_danger_active = red.opacity(0.36);
+    t.button_danger_foreground = hsla(0., 0.86, 0.74, 1.0);
+    t.success = green;
+    t.success_hover = hsla(142.0 / 360.0, 0.62, 0.62, 1.0);
+    t.success_active = hsla(142.0 / 360.0, 0.55, 0.46, 1.0);
+    t.success_foreground = ink;
+    t.button_success = green.opacity(0.16);
+    t.button_success_hover = green.opacity(0.24);
+    t.button_success_active = green.opacity(0.32);
+    t.button_success_foreground = hsla(142.0 / 360.0, 0.62, 0.70, 1.0);
+    t.warning = amber;
+    t.warning_hover = hsla(38.0 / 360.0, 0.92, 0.68, 1.0);
+    t.warning_active = hsla(38.0 / 360.0, 0.90, 0.52, 1.0);
+    t.warning_foreground = ink;
+    t.button_warning = amber.opacity(0.16);
+    t.button_warning_hover = amber.opacity(0.24);
+    t.button_warning_active = amber.opacity(0.32);
+    t.button_warning_foreground = hsla(38.0 / 360.0, 0.92, 0.72, 1.0);
+    t.info = cyan;
+    t.info_hover = hsla(199.0 / 360.0, 0.80, 0.68, 1.0);
+    t.info_active = hsla(199.0 / 360.0, 0.78, 0.52, 1.0);
+    t.info_foreground = ink;
+    t.button_info = cyan.opacity(0.16);
+    t.button_info_hover = cyan.opacity(0.24);
+    t.button_info_active = cyan.opacity(0.32);
+    t.button_info_foreground = hsla(199.0 / 360.0, 0.82, 0.72, 1.0);
+
+    // Controls and lists.
+    t.link = blue;
+    t.link_hover = blue_hover;
+    t.link_active = blue_active;
+    t.progress_bar = blue;
+    t.slider_bar = blue;
+    t.slider_thumb = fg;
+    t.switch = hsla(0., 0., 0.34, 1.0);
+    t.switch_thumb = fg;
+    t.skeleton = hsla(0., 0., 0.18, 1.0);
+    t.scrollbar = transparent;
+    t.scrollbar_thumb = hsla(0., 0., 1., 0.28);
+    t.scrollbar_thumb_hover = hsla(0., 0., 1., 0.45);
+    t.drag_border = blue;
+    t.drop_target = blue.opacity(0.20);
+    t.colors.list = popover;
+    t.list_hover = secondary_hover;
+    t.list_active = blue_soft;
+    t.list_active_border = blue;
+    t.list_even = popover;
+    t.list_head = popover;
+    t.tab = hsla(0., 0., 0.17, 1.0);
+    t.tab_active = hsla(0., 0., 0.28, 1.0);
+    t.tab_active_foreground = fg;
+    t.tab_foreground = muted_fg;
+    t.tab_bar = hsla(0., 0., 0.16, 1.0);
+    t.tab_bar_segmented = hsla(0., 0., 0.20, 1.0);
+    t.title_bar = hsla(0., 0., 0.14, 1.0);
+    t.title_bar_border = border;
+    t.status_bar = hsla(0., 0., 0.16, 1.0);
+    t.status_bar_border = border;
 }
 
 /// Word 365 "Colorful" chrome colours, derived from the light/dark mode and the accent.
@@ -68,11 +234,11 @@ pub fn chrome(cx: &App) -> Chrome {
     let t = cx.theme();
     if t.mode.is_dark() {
         Chrome {
-            title_bg: hsla(0., 0., 0.12, 1.),
+            title_bg: hsla(0., 0., 0.14, 1.),
             title_fg: t.foreground,
             title_hover: hsla(0., 0., 1., 0.08),
             strip_bg: hsla(0., 0., 0.16, 1.),
-            card_bg: hsla(0., 0., 0.21, 1.),
+            card_bg: hsla(0., 0., 0.20, 1.),
             desk: hsla(0., 0., 0.10, 1.),
         }
     } else if !cfg!(target_os = "windows") {
@@ -221,9 +387,21 @@ pub fn icon_btn(id: impl Into<ElementId>, icon: IconName, tip: impl Into<SharedS
     Button::new(id).ghost().xsmall().icon(Icon::new(icon).with_size(px(15.))).tooltip(tip)
 }
 
-/// Up to three small controls stacked vertically.
+/// Small controls in columns of at most three rows. More than three wrap to a second
+/// column so they never overflow the fixed ribbon height (the caller keeps items in order).
 pub fn stack(items: impl IntoIterator<Item = AnyElement>) -> Div {
-    v_flex().gap_0p5().justify_center().children(items.into_iter().map(|it| row().child(it)))
+    let mut cols: Vec<Vec<AnyElement>> = Vec::new();
+    for item in items {
+        if cols.last().is_none_or(|c| c.len() == 3) {
+            cols.push(Vec::new());
+        }
+        cols.last_mut().expect("just pushed").push(item);
+    }
+    let col = |items: Vec<AnyElement>| v_flex().gap_0p5().justify_center().children(items.into_iter().map(|it| row().child(it)));
+    if cols.len() <= 1 {
+        return col(cols.pop().unwrap_or_default());
+    }
+    h_flex().gap_1().items_center().justify_center().children(cols.into_iter().map(col))
 }
 
 /// A captioned ribbon group followed by a short inset divider, with an optional ↘ launcher.
@@ -259,7 +437,7 @@ pub fn group(
                     )
                 }),
         );
-    h_flex().h_full().child(column).child(div().w(px(1.)).h(px(RIBBON_H - 26.)).bg(border))
+    h_flex().flex_none().h_full().child(column).child(div().w(px(1.)).h(px(RIBBON_H - 26.)).bg(border))
 }
 
 /// A ribbon tab title; the selected one is semibold in the accent colour over a short bar.

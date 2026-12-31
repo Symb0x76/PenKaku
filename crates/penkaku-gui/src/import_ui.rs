@@ -104,6 +104,7 @@ pub fn import_path(view: Entity<DocView>, path: PathBuf, window: &mut Window, cx
                     .child(Button::new("imp-append").label("追加").on_click(pick(ImportMode::Append)))
                     .child(Button::new("imp-over").primary().label("覆盖").on_click(pick(ImportMode::Overwrite))),
             )
+            .on_ok(|_, _, _| false)
     });
 }
 

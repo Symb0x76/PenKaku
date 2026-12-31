@@ -166,12 +166,19 @@ impl PenKakuApp {
         self.stream_page(page, gcode::emit_written(chosen, profile), &chosen.page.stroke_chars, cx);
     }
 
+    /// Build the job and its progress map from the same strokes, including for a local rewrite.
+    pub(super) fn page_job(&self, page: usize, code: gcode::PageCode, stroke_chars: &[usize], cx: &App) -> (Job, resume::JobMeta) {
+        let ids = self.doc.read(cx).doc().ids();
+        let meta = resume::JobMeta::new(page, &code.stroke_lines, stroke_chars, ids);
+        let job = Job { first_page: page, pages: vec![code.text], maps: vec![code.stroke_lines], pens: vec![code.pens] };
+        (job, meta)
+    }
+
     /// A full page and a resumed suffix use the same job and sheet-change bookkeeping.
     pub(super) fn stream_page(&mut self, page: usize, code: gcode::PageCode, stroke_chars: &[usize], cx: &mut Context<Self>) {
-        let ids = self.doc.read(cx).doc().ids();
-        self.resume.job_started(Some(resume::JobMeta::new(page, &code.stroke_lines, stroke_chars, ids)));
+        let (job, meta) = self.page_job(page, code, stroke_chars, cx);
+        self.resume.job_started(Some(meta));
         (self.writing, self.sheet_change) = (Some(page), None);
-        let job = Job { first_page: page, pages: vec![code.text], maps: vec![code.stroke_lines], pens: vec![code.pens] };
         self.device.update(cx, |d, cx| d.run(job, cx));
     }
 
@@ -193,9 +200,11 @@ impl PenKakuApp {
     }
 
     fn on_device_event(&mut self, ev: DevEvent, window: &mut Window, cx: &mut Context<Self>) {
-        // A 落笔校准 test is not the document: leave the break point alone.
-        let calibrating = self.device.read(cx).job.is_some_and(|j| j.calibration);
-        let at = if calibrating {
+        // Calibration and local rewrites must preserve the document break point.
+        let job = self.device.read(cx).job;
+        let calibrating = job.is_some_and(|j| j.calibration || j.depth_probe || j.depth_verify);
+        let local_rewrite = job.is_some_and(|j| j.local_rewrite);
+        let at = if calibrating || local_rewrite {
             None
         } else {
             let doc = self.doc.read(cx).doc();
@@ -203,6 +212,23 @@ impl PenKakuApp {
         };
         let interrupted = matches!(&ev, DevEvent::JobEnded { outcome: JobOutcome::Stopped | JobOutcome::Failed(_), .. });
         let page_done = self.writing_ended(&ev, cx);
+        match &ev {
+            DevEvent::JobEnded { .. } => {
+                self.doc.update(cx, |d, cx| d.set_writing_highlight(None, cx));
+                if local_rewrite {
+                    self.resume.clear_meta();
+                }
+            }
+            DevEvent::Progress { page, done, .. } if !calibrating => {
+                let id = self.resume.writing_char_id(*page, *done);
+                let idx = id.and_then(|id| self.doc.read(cx).doc().ids().iter().position(|&x| x == id));
+                self.doc.update(cx, |d, cx| d.set_writing_highlight(idx, cx));
+            }
+            DevEvent::AwaitingSheet { .. } if !calibrating => {
+                self.doc.update(cx, |d, cx| d.set_writing_highlight(None, cx));
+            }
+            _ => {}
+        }
         let notice = self.device.update(cx, |d, cx| d.on_event(ev, cx));
         match notice {
             Notice::None => {}

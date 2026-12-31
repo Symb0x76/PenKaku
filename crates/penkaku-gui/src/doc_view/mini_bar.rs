@@ -8,22 +8,27 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Selectable as _, Sizable as _,
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{DocView, ToggleUnderline, TiltRight, ClearFormat, ToggleTitle};
+use super::{DocView, GAP, Geom, ToggleUnderline, TiltRight, ClearFormat, ToggleTitle, page_cols};
 use crate::state::AppState;
 
 /// Room the bar needs above the line, px.
 const BAR_H: f32 = 40.0;
+/// Rough width of the bar, px; used only to choose which side to grow toward.
+const BAR_W: f32 = 360.0;
 
 /// 字号 choices (ChiXie3 units, 100 = 20 pt).
 pub(crate) const SIZES: [f32; 10] = [50.0, 60.0, 70.0, 80.0, 90.0, 100.0, 110.0, 120.0, 140.0, 160.0];
 
 impl DocView {
-    /// Track whether the pointer is on the selected text (mouse moves without a drag).
+    /// Hovering the selected text opens the bar; leaving it does not close the bar (so the
+    /// pointer can travel to it and click); collapsing the selection closes it in `after_move`.
     pub(super) fn track_hover(&mut self, p: Point<Pixels>, cx: &mut Context<Self>) {
+        if self.mini_open || self.doc.selection().is_empty() {
+            return;
+        }
         let sel = self.doc.selection();
-        let on = !sel.is_empty() && self.char_at_point(p).is_some_and(|i| sel.contains(&i));
-        if on != self.mini_open {
-            self.mini_open = on;
+        if self.char_at_point(p).is_some_and(|i| sel.contains(&i)) {
+            self.mini_open = true;
             cx.notify();
         }
     }
@@ -37,19 +42,52 @@ impl DocView {
         cx.notify();
     }
 
-    /// Where the bar goes: above the selection's first line, or below it when there is no room
-    /// above inside the page view (`true` = below).
-    fn mini_bar_anchor(&self) -> Option<(Point<Pixels>, bool)> {
-        let g = self.geom.get()?;
+    /// Where the bar goes, in window coordinates: above the selection's first line, or below it
+    /// when there is no room above inside the document viewport. Returns `None` when the line
+    /// has scrolled out of the viewport. Also chooses the horizontal growth direction so a
+    /// selection near the right edge does not push the bar into the side pane.
+    fn mini_bar_anchor(&self, cx: &App) -> Option<(Point<Pixels>, bool, bool)> {
+        let vp = self.scroll.bounds();
+        if vp.size.width <= px(0.) || vp.size.height <= px(0.) {
+            return None;
+        }
+        // Build geometry from the current scroll offset; the painted `geom` lags one frame
+        // behind while scrolling.
+        let st = cx.global::<AppState>();
+        let page = &st.settings.page;
+        let pages = self.layout.pages.len().max(1);
+        let cols = page_cols(f32::from(vp.size.width), page.paper.0 * self.zoom, pages, st.settings.ui.double_page);
+        let rows = pages.div_ceil(cols);
+        let total_h = GAP + rows as f32 * (page.paper.1 * self.zoom + GAP);
+        let total_w = cols as f32 * page.paper.0 * self.zoom + (cols + 1) as f32 * GAP;
+        let content_w = f32::from(vp.size.width).max(total_w);
+        let bounds = Bounds::new(vp.origin + self.scroll.offset(), size(px(content_w), px(total_h)));
+        let g = Geom::new(bounds, page, self.zoom, cols);
         let sel = self.doc.selection();
         let b = self.layout.boxes.get(sel.start)?;
         let l = self.layout.lines.get(b.line)?;
         let top = g.screen(b.page, b.x0, l.top);
-        if top.y - px(BAR_H) < self.scroll.bounds().top() {
-            Some((g.screen(b.page, b.x0, l.bottom), true))
-        } else {
-            Some((top, false))
+        let bottom = g.screen(b.page, b.x0, l.bottom);
+        // The selected line is no longer visible in the document pane: hide the bar rather than
+        // letting it follow the selection over the ribbon / status bar / side pane.
+        if bottom.y <= vp.top() || top.y >= vp.bottom() {
+            return None;
         }
+        let need = px(BAR_H);
+        let fits_above = top.y - need >= vp.top();
+        let fits_below = bottom.y + need <= vp.bottom();
+        let (below, y) = if fits_above {
+            (false, top.y)
+        } else if fits_below {
+            (true, bottom.y)
+        } else if top.y - vp.top() >= vp.bottom() - bottom.y {
+            (false, top.y.max(vp.top() + need))
+        } else {
+            (true, bottom.y.min(vp.bottom() - need))
+        };
+        let x = top.x.clamp(vp.left() + px(4.), vp.right() - px(4.));
+        let right_anchor = x + px(BAR_W) > vp.right();
+        Some((point(x, y), below, right_anchor))
     }
 
     /// The bar, once the selection is hovered. It stays (the bar and its menus occlude the page)
@@ -58,7 +96,7 @@ impl DocView {
         if self.doc.selection().is_empty() || self.selecting || !self.mini_open {
             return None;
         }
-        let (at, below) = self.mini_bar_anchor()?;
+        let (at, below, right_anchor) = self.mini_bar_anchor(cx)?;
         let theme = cx.theme();
         let (bg, border) = (theme.popover, theme.border);
         let fs = self.format_state(cx);
@@ -114,7 +152,12 @@ impl DocView {
             .child(act("mini-underline", IconName::Underline, "下划线 (Ctrl+U)", fs.underline, || Box::new(ToggleUnderline)))
             .child(act("mini-clear", IconName::RemoveFormatting, "清除格式", false, || Box::new(ClearFormat)));
         let wrap = div().id("mini-bar-wrap").occlude().map(|el| if below { el.pt_1() } else { el.pb_1() }).child(bar);
-        let corner = if below { Anchor::TopLeft } else { Anchor::BottomLeft };
-        Some(deferred(anchored().position(at).anchor(corner).snap_to_window().child(wrap)).with_priority(1).into_any_element())
+        let corner = match (below, right_anchor) {
+            (true, false) => Anchor::TopLeft,
+            (true, true) => Anchor::TopRight,
+            (false, false) => Anchor::BottomLeft,
+            (false, true) => Anchor::BottomRight,
+        };
+        Some(anchored().position(at).anchor(corner).snap_to_window().child(wrap).into_any_element())
     }
 }

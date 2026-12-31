@@ -2,6 +2,7 @@
 //! scale and place them, keep the scan as the page background, and 内边距识别 from it.
 
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use penkaku_import::{DetectedPage, DetectedTable};
@@ -145,6 +146,15 @@ impl TemplatesView {
             )
             .size_full();
             let count: usize = pages.iter().map(|p| p.tables.iter().map(|t| t.cells.len()).sum::<usize>()).sum();
+            let apply: crate::ActionFn = Rc::new({
+                let (pages, view, width, x, y) = (pages.clone(), view.clone(), width.clone(), x.clone(), y.clone());
+                move |w, cx| {
+                    let n = |e: &Entity<InputState>| e.read(cx).value().trim().parse::<f32>().ok().filter(|v| v.is_finite());
+                    let (wd, xx, yy) = (n(&width).unwrap_or(w0).max(5.0), n(&x).unwrap_or(x0).max(0.0), n(&y).unwrap_or(y0).max(0.0));
+                    view.update(cx, |v, cx| v.apply_import(&pages, wd, xx, yy, w, cx));
+                }
+            });
+            let apply_btn = apply.clone();
             d.title("导入表格")
                 .w(px(560.))
                 .child(
@@ -166,13 +176,14 @@ impl TemplatesView {
                 )
                 .footer(h_flex().justify_end().gap_2().child(Button::new("im-cancel").label("取消").on_click(|_: &ClickEvent, w, cx| w.close_dialog(cx))).child(
                     Button::new("im-ok").primary().label("确认").on_click(move |_: &ClickEvent, w, cx| {
-                        let n = |e: &Entity<InputState>| e.read(cx).value().trim().parse::<f32>().ok().filter(|v| v.is_finite());
-                        let (wd, xx, yy) = (n(&width).unwrap_or(w0).max(5.0), n(&x).unwrap_or(x0).max(0.0), n(&y).unwrap_or(y0).max(0.0));
-                        let pages = pages.clone();
-                        view.update(cx, |v, cx| v.apply_import(&pages, wd, xx, yy, w, cx));
+                        apply_btn(w, cx);
                         w.close_dialog(cx);
                     }),
                 ))
+                .on_ok(move |_, w, cx| {
+                    apply(w, cx);
+                    true
+                })
         });
     }
 

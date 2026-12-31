@@ -332,7 +332,7 @@ impl TemplatesView {
     }
 
     /// 导入…: template SVGs, a ZIP of them, an Excel form (.xlsx) or ChiXie3's .cx files.
-    fn import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -405,7 +405,7 @@ impl TemplatesView {
                     .when(i == self.selected, |el| el.bg(sel_bg))
                     .hover(|s| s.bg(hover))
                     .child(Icon::new(icon).with_size(px(16.)))
-                    .child(div().flex_1().text_sm().child(t.name.clone()))
+                    .child(div().flex_1().min_w_0().truncate().text_sm().child(t.name.clone()))
                     .when(is_active, |el| el.child(div().text_xs().text_color(muted).child("使用中")))
                     .on_click(cx.listener(move |v, _: &ClickEvent, w, cx| v.select(i, w, cx)))
                     .into_any_element()
@@ -414,7 +414,7 @@ impl TemplatesView {
         let can_delete = st.templates.templates.len() > 1;
         let is_table = matches!(self.draft.as_ref().map(|t| &t.kind), Some(TemplateKind::Table(_)));
         v_flex()
-            .w(px(240.))
+            .w(px(220.))
             .flex_none()
             .gap_2()
             .child(
@@ -766,12 +766,14 @@ impl Render for TemplatesView {
         let theme = cx.theme();
         let (desk, border) = (theme.muted, theme.border);
         h_flex()
+            .id("templates-page")
             .size_full()
-            .gap_6()
+            .gap_4()
             .items_start()
+            .overflow_x_scroll()
             .child(self.list(cx))
             .child(div().w(px(440.)).flex_none().child(self.form(cx)))
-            .child(div().flex_1().min_w(px(240.)).h(px(520.)).rounded_md().bg(desk).p_3().child(
+            .child(div().flex_1().min_w(px(200.)).h(px(520.)).rounded_md().bg(desk).p_3().child(
                 if matches!(self.draft.as_ref().map(|t| &t.kind), Some(TemplateKind::Table(_))) {
                     self.table_canvas(cx)
                 } else {

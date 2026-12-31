@@ -6,9 +6,10 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, ThemeMode, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use penkaku_core::config::ThemePreference;
 
 use super::PenKakuApp;
 use crate::state::AppState;
@@ -35,7 +36,7 @@ const NAV: [(&str, IconName, Option<Stage>); 7] = [
 
 impl PenKakuApp {
     pub fn open_backstage(&mut self, stage: Stage, window: &mut Window, cx: &mut Context<Self>) {
-        if stage == Stage::Templates && self.backstage != Some(Stage::Templates) {
+        if stage == Stage::Templates && self.backstage != Some(Stage::Templates) && !self.templates.read(cx).is_dirty() {
             let st = cx.global::<AppState>();
             let active = st.settings.page.template.clone();
             let ix = active.and_then(|n| st.templates.templates.iter().position(|t| t.name == n)).unwrap_or(0);
@@ -54,9 +55,15 @@ impl PenKakuApp {
 
     pub(super) fn render_backstage(&mut self, stage: Stage, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let (bg, fg, nav_bg, nav_fg) = (theme.background, theme.foreground, theme.primary, theme.primary_foreground);
-        let nav_hover = theme.primary_hover;
-        let nav_sel = nav_fg.opacity(0.18);
+        let (bg, fg) = (theme.background, theme.foreground);
+        let dark = theme.mode.is_dark();
+        // Light follows Word's blue File rail; dark uses the app's neutral chrome instead of a
+        // full-height saturated blue slab, with a blue-tinted pill for the active page.
+        let (nav_bg, nav_fg, nav_hover, nav_sel) = if dark {
+            (hsla(0., 0., 0.16, 1.), theme.foreground, hsla(0., 0., 1., 0.06), theme.secondary_active)
+        } else {
+            (theme.primary, theme.primary_foreground, theme.primary_hover, theme.primary_foreground.opacity(0.18))
+        };
         let items = NAV.iter().enumerate().map(|(i, (label, icon, target))| {
             let (target, label) = (*target, *label);
             h_flex()
@@ -79,6 +86,8 @@ impl PenKakuApp {
             .w(px(200.))
             .h_full()
             .bg(nav_bg)
+            .border_r_1()
+            .border_color(if dark { theme.border } else { theme.primary })
             .py_3()
             .child(
                 h_flex()
@@ -89,6 +98,7 @@ impl PenKakuApp {
                     .text_color(nav_fg)
                     .hover(|s| s.bg(nav_hover))
                     .child(Icon::new(IconName::ArrowLeft).with_size(px(22.)))
+                    .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new("返回文档 (Esc)").build(w, cx))
                     .on_click(cx.listener(|t, _: &ClickEvent, w, cx| t.close_backstage(w, cx))),
             )
             .children(items);
@@ -202,21 +212,36 @@ impl PenKakuApp {
 
     #[inline(never)]
     fn bs_options(&self, cx: &mut Context<Self>) -> AnyElement {
-        let dark = cx.theme().mode == ThemeMode::Dark;
         let st = cx.global::<AppState>();
+        let pref = st.settings.ui.theme;
         let show_guides = st.settings.ui.show_guides;
         let muted = cx.theme().muted_foreground;
         let path = st.settings_path.display().to_string();
+        let this = cx.entity();
+        let theme_menu = Button::new("opt-theme")
+            .small()
+            .outline()
+            .label(crate::ribbon::theme_pref_label(pref))
+            .dropdown_caret(true)
+            .dropdown_menu(move |m, _w, _cx| {
+                [ThemePreference::System, ThemePreference::Light, ThemePreference::Dark].into_iter().fold(m, |m, p| {
+                    let this = this.clone();
+                    m.item(PopupMenuItem::new(crate::ribbon::theme_pref_label(p)).checked(p == pref).on_click(move |_, window, cx| {
+                        this.update(cx, |t, cx| t.set_theme_pref(p, window, cx));
+                    }))
+                })
+            });
         v_flex()
             .gap_4()
             .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child("常规"))
-            .child(Checkbox::new("opt-dark").label("深色模式").checked(dark).on_click(|v: &bool, window, cx| {
-                let v = *v;
-                crate::ribbon::set_theme(v, Some(window), cx);
-                let st = cx.global_mut::<AppState>();
-                st.settings.ui.dark = v;
-                st.save_settings();
-            }))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().text_sm().child("外观"))
+                    .child(theme_menu)
+                    .child(div().text_xs().text_color(muted).child("跟随系统会随系统的浅色 / 深色模式自动切换")),
+            )
             .child(Checkbox::new("opt-guides").label("在页面上显示模板格线").checked(show_guides).on_click(cx.listener(|t, v: &bool, _w, cx| {
                 let v = *v;
                 t.edit_settings(cx, |st| st.settings.ui.show_guides = v);
@@ -244,9 +269,10 @@ impl PenKakuApp {
                     .child(Button::new("opt-style").icon(Icon::new(IconName::Import)).label("导入手写效果（config.ini）…").on_click(cx.listener(
                         |t, _: &ClickEvent, w, cx| t.import_style(w, cx),
                     )))
-                    .child(Button::new("opt-tpl").icon(Icon::new(IconName::LayoutGrid)).label("导入模板（.cx）…").on_click(cx.listener(
-                        |t, _: &ClickEvent, w, cx| t.open_backstage(super::Stage::Templates, w, cx),
-                    ))),
+                    .child(Button::new("opt-tpl").icon(Icon::new(IconName::LayoutGrid)).label("导入模板…").on_click(cx.listener(|t, _: &ClickEvent, w, cx| {
+                        t.open_backstage(super::Stage::Templates, w, cx);
+                        t.templates.update(cx, |v, cx| v.import(w, cx));
+                    }))),
             )
             .child(div().text_xs().text_color(muted).child(format!("设置文件：{path}")))
             .into_any_element()

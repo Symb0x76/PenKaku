@@ -5,6 +5,7 @@ pub mod calibration;
 pub mod chixie3_devices;
 pub mod config;
 pub mod deformation;
+pub mod depth;
 pub mod diagram;
 pub mod font;
 pub mod font_store;

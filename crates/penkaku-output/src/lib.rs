@@ -6,5 +6,8 @@ pub mod pdf;
 pub mod picture_sheet;
 pub mod plan;
 
-pub use emit::{LADDER_GAP_MM, PageCode, depth_ladder, emit, emit_document, emit_mapped, emit_written, standalone};
+pub use emit::{
+    DEPTH_PROBE_GAP_MM, DEPTH_PROBE_LINE_MM, LADDER_GAP_MM, PageCode, ProbeStation, depth_ladder, depth_probe, depth_verify, emit, emit_document, emit_mapped,
+    emit_written, probe_stations, standalone,
+};
 pub use plan::{OutputOptions, Sheet, Written, plan, plan_all, write};

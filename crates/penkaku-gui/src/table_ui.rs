@@ -1,6 +1,8 @@
 //! Table forms in the editor: the 内容溢出 dialog for one cell and 批量溢出处理 for all of them.
 //! Overflow policies live on the template's cells, so a choice applies to every copy of the page.
 
+use std::rc::Rc;
+
 use penkaku_core::layout::{CellInfo, Overflow};
 use penkaku_template::{Template, TemplateKind};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -106,6 +108,7 @@ pub fn open_overflow(view: Entity<DocView>, info: CellInfo, window: &mut Window,
                     w.close_dialog(cx);
                 }))),
         )
+        .on_ok(|_, _, _| false)
     });
 }
 
@@ -117,6 +120,12 @@ pub fn open_batch_overflow(view: Entity<DocView>, window: &mut Window, cx: &mut 
         let muted = cx.theme().muted_foreground;
         let (pick, run) = (choice.clone(), choice.clone());
         let view = view.clone();
+        let submit: crate::ActionFn = Rc::new(move |w, cx| {
+            let n = batch_overflow(&view, run.get(), cx);
+            let msg = if n == 0 { "没有单元格内容溢出".to_string() } else { format!("已处理 {n} 个溢出单元格") };
+            w.push_notification(Notification::success(msg), cx);
+        });
+        let submit_btn = submit.clone();
         d.title("批量溢出处理").w(px(420.)).child(
             v_flex()
                 .gap_2()
@@ -132,12 +141,14 @@ pub fn open_batch_overflow(view: Entity<DocView>, window: &mut Window, cx: &mut 
                 )
                 .child(div().text_sm().child(format!("当前溢出单元格：{count} 个")))
                 .child(h_flex().justify_end().child(Button::new("ov-run").small().primary().label("开始处理").on_click(move |_, w, cx| {
-                    let n = batch_overflow(&view, run.get(), cx);
-                    let msg = if n == 0 { "没有单元格内容溢出".to_string() } else { format!("已处理 {n} 个溢出单元格") };
-                    w.push_notification(Notification::success(msg), cx);
+                    submit_btn(w, cx);
                     w.close_dialog(cx);
                 }))),
         )
+        .on_ok(move |_, w, cx| {
+            submit(w, cx);
+            true
+        })
     });
 }
 
@@ -240,6 +251,7 @@ pub fn open_batch_import(view: Entity<DocView>, window: &mut Window, cx: &mut Ap
                 )
                 .child(body),
         )
+        .on_ok(|_, _, _| false)
     });
 }
 
