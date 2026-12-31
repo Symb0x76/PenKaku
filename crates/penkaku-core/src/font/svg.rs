@@ -74,6 +74,24 @@ fn unicode_attr(c: char) -> String {
     if c.is_whitespace() || c.is_control() { format!("&#x{:X};", c as u32) } else { quick_xml::escape::escape(c.to_string()).into_owned() }
 }
 
+/// A file with no supported glyphs is unusable, even if it is valid XML.
+pub fn read_file(path: &std::path::Path) -> Result<(Font, FontMeta)> {
+    let (font, meta) = read(&std::fs::read(path)?)?;
+    if font.glyphs.is_empty() {
+        return Err(Error::Font(format!("{} has no usable SVG glyphs", path.display())));
+    }
+    Ok((font, meta))
+}
+
+fn font_source(e: &BytesStart) -> FontSource {
+    match attr(e, "source").as_deref() {
+        Some("cloud") => attr(e, "cloud-id").and_then(|v| v.parse().ok())
+            .map_or(FontSource::Imported, |id| FontSource::Cloud { id }),
+        Some("generated") => FontSource::Generated,
+        _ => FontSource::Imported,
+    }
+}
+
 /// Parse an SVG font. Glyphs whose `unicode` is not exactly one char, or whose path uses
 /// anything but straight lines, are skipped (like the JSON reader skips malformed glyphs).
 pub fn read(bytes: &[u8]) -> Result<(Font, FontMeta)> {
@@ -82,44 +100,41 @@ pub fn read(bytes: &[u8]) -> Result<(Font, FontMeta)> {
     let mut font = Font::default();
     let (mut name, mut family, mut source) = (None, None, FontSource::Imported);
     let (mut upm, mut ascent, mut default_adv) = (1000.0f64, None, 0.0f64);
-    let mut glyphs: Vec<(String, Option<f64>, String)> = Vec::new();
+    // Font metrics can follow the glyphs. Keep borrowed tags until the metrics are known.
+    let mut glyphs = Vec::new();
     loop {
         let ev = r.read_event().map_err(|e| Error::Font(format!("svg: {e}")))?;
-        let e = match &ev {
+        let e = match ev {
             Event::Start(e) | Event::Empty(e) => e,
             Event::Eof => break,
             _ => continue,
         };
         match e.local_name().as_ref() {
             b"font" if e.name().as_ref() == b"penkaku:font" => {
-                name = attr(e, "name");
-                source = match (attr(e, "source").as_deref(), attr(e, "cloud-id").and_then(|v| v.parse().ok())) {
-                    (Some("cloud"), Some(id)) => FontSource::Cloud { id },
-                    (Some("generated"), _) => FontSource::Generated,
-                    _ => FontSource::Imported,
-                };
+                name = attr(&e, "name");
+                source = font_source(&e);
             }
-            b"font" => default_adv = num(e, "horiz-adv-x").unwrap_or(0.0),
+            b"font" => default_adv = num(&e, "horiz-adv-x").unwrap_or(0.0),
             b"font-face" => {
-                family = attr(e, "font-family");
-                upm = num(e, "units-per-em").filter(|v| *v > 0.0).unwrap_or(1000.0);
-                ascent = num(e, "ascent");
+                family = attr(&e, "font-family");
+                upm = num(&e, "units-per-em").filter(|v| *v > 0.0).unwrap_or(1000.0);
+                ascent = num(&e, "ascent");
             }
-            b"glyph" => {
-                if let (Some(u), Some(d)) = (attr(e, "unicode"), attr(e, "d").or_else(|| Some(String::new()))) {
-                    glyphs.push((u, num(e, "horiz-adv-x"), d));
-                }
-            }
+            b"glyph" => glyphs.push(e),
             _ => {}
         }
     }
     let ascent = ascent.unwrap_or(upm * 0.8);
     let k = EM / upm;
-    for (u, adv, d) in glyphs {
+    font.glyphs.reserve(glyphs.len());
+    for e in glyphs {
+        let Some(u) = attr(&e, "unicode") else { continue };
         let mut it = u.chars();
         let (Some(c), None) = (it.next(), it.next()) else { continue };
+        let d = attr(&e, "d").unwrap_or_default();
         let Some(strokes) = parse_path(&d, |x, y| ((x * k) as f32, ((ascent - y) * k) as f32)) else { continue };
-        font.glyphs.insert(c, Glyph { advance: (adv.unwrap_or(default_adv) * k) as f32, strokes });
+        let advance = (num(&e, "horiz-adv-x").unwrap_or(default_adv) * k) as f32;
+        font.glyphs.insert(c, Glyph { advance, strokes });
     }
     let name = name.or(family).unwrap_or_default();
     Ok((font, FontMeta { name, source }))
@@ -142,11 +157,7 @@ pub fn read_meta(bytes: &[u8]) -> Option<(FontMeta, usize)> {
             b"font" if e.name().as_ref() == b"penkaku:font" => {
                 name = attr(e, "name");
                 chars = attr(e, "chars").and_then(|v| v.parse().ok());
-                source = match (attr(e, "source").as_deref(), attr(e, "cloud-id").and_then(|v| v.parse().ok())) {
-                    (Some("cloud"), Some(id)) => FontSource::Cloud { id },
-                    (Some("generated"), _) => FontSource::Generated,
-                    _ => FontSource::Imported,
-                };
+                source = font_source(e);
             }
             b"font" => is_font = true,
             b"font-face" => family = attr(e, "font-family"),
@@ -174,51 +185,38 @@ fn num(e: &BytesStart, name: &str) -> Option<f64> {
 /// command letter are line-tos, as in SVG). `None` for anything else.
 fn parse_path(d: &str, map: impl Fn(f64, f64) -> (f32, f32)) -> Option<Vec<Vec<(f32, f32)>>> {
     let mut strokes: Vec<Vec<(f32, f32)>> = Vec::new();
-    let mut nums: Vec<f64> = Vec::new();
-    let mut cmd = None;
-    let flush = |cmd: Option<char>, nums: &mut Vec<f64>, strokes: &mut Vec<Vec<(f32, f32)>>| -> Option<()> {
-        if !nums.len().is_multiple_of(2) {
-            return None;
+    let mut move_to = false;
+    let mut x = None;
+    let mut start = 0;
+    // Parse directly from the attribute. A minus starts a number unless it follows an exponent.
+    for (i, b) in d.bytes().chain(std::iter::once(b' ')).enumerate() {
+        match b {
+            b'0'..=b'9' | b'.' | b'+' | b'e' | b'E' => continue,
+            b'-' if i == start || matches!(d.as_bytes()[i - 1], b'e' | b'E') => continue,
+            b'M' | b'L' | b'-' | b' ' | b',' | b'\t' | b'\n' | b'\r' => {}
+            _ => return None,
         }
-        for (k, p) in nums.chunks(2).enumerate() {
-            let pt = map(p[0], p[1]);
-            match (cmd?, k) {
-                ('M', 0) => strokes.push(vec![pt]),
-                ('M' | 'L', _) => strokes.last_mut()?.push(pt),
-                _ => return None,
+        if start < i {
+            let n = d[start..i].parse().ok()?;
+            if let Some(x) = x.take() {
+                if move_to {
+                    strokes.push(Vec::new());
+                    move_to = false;
+                }
+                strokes.last_mut()?.push(map(x, n));
+            } else {
+                x = Some(n);
             }
         }
-        nums.clear();
-        Some(())
-    };
-    let mut token = String::new();
-    for ch in d.chars().chain(std::iter::once(' ')) {
-        match ch {
-            'M' | 'L' => {
-                push_num(&mut token, &mut nums)?;
-                flush(cmd, &mut nums, &mut strokes)?;
-                cmd = Some(ch);
+        if matches!(b, b'M' | b'L') {
+            if x.is_some() {
+                return None;
             }
-            c if c.is_ascii_alphabetic() && c != 'e' && c != 'E' => return None,
-            ' ' | ',' | '\t' | '\n' | '\r' => push_num(&mut token, &mut nums)?,
-            '-' if !token.is_empty() && !token.ends_with(['e', 'E']) => {
-                push_num(&mut token, &mut nums)?;
-                token.push('-');
-            }
-            c => token.push(c),
+            move_to = b == b'M';
         }
+        start = if b == b'-' { i } else { i + 1 };
     }
-    flush(cmd, &mut nums, &mut strokes)?;
-    strokes.retain(|s| !s.is_empty());
-    Some(strokes)
-}
-
-fn push_num(token: &mut String, nums: &mut Vec<f64>) -> Option<()> {
-    if !token.is_empty() {
-        nums.push(token.parse().ok()?);
-        token.clear();
-    }
-    Some(())
+    x.is_none().then_some(strokes)
 }
 
 #[cfg(test)]
@@ -243,6 +241,15 @@ mod tests {
         let (back, m) = read(svg.as_bytes()).unwrap();
         assert_eq!(m, meta());
         assert_eq!(back, f);
+    }
+
+    #[test]
+    fn path_numbers_and_incomplete_pairs() {
+        let parse = |d| parse_path(d, |x, y| (x as f32, y as f32));
+        assert_eq!(parse("M-1e-2-2E+1 3,4L5 6M7 8"), Some(vec![vec![(-0.01, -20.), (3., 4.), (5., 6.)], vec![(7., 8.)]]));
+        for d in ["L1 2", "M1 L2 3", "M1 2 3", "M1 2 C3 4", "M1 你", "M0 1-"] {
+            assert_eq!(parse(d), None, "{d}");
+        }
     }
 
     #[test]

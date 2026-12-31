@@ -11,8 +11,10 @@ also drive a real plotter over serial or Wi-Fi (telnet).
 
 ## Font
 
-Offline commands take a decrypted glyph JSON font: `--font-json <file>`. `write` can also use a
-collected online font (`--font-id N`, login via `CHIXIE_ACCOUNT` / `CHIXIE_PASSWORD`). The repo's
+Run `penkaku-cli fonts` to see the local folders and font IDs. Place single-line SVG fonts
+directly in the listed folder, then use `--font-id ID` or pass `--font file.svg` directly.
+Inspect the font's characters with `penkaku-cli fonts --chars ID`. Glyph JSON files are also
+supported via `--font-json file.json`. The repo's
 test font `crates/penkaku-core/tests/fixtures/font_fixture.json` has only a few glyphs: use it
 for smoke tests, not real output.
 

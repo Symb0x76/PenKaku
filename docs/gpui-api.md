@@ -209,7 +209,7 @@ div().bg(cx.theme().background).text_color(cx.theme().foreground).border_1().bor
 - Table/List/VirtualList component signatures not inspected.
 - `Sidebar` renders via a virtual `list` and needs a bounded height (`h_full` inside a sized parent).
 
-## 11. Ribbon widgets (verified 2026-11-07 against gpui-component 0.9.0 source; used in app/ribbon_tabs.rs)
+## 11. Ribbon widgets (verified 2026-11-07 against gpui-component 0.9.0 source, used in app/ribbon_tabs.rs and app/ribbon_tabs/)
 
 - **Icons:**
   - `Icon::new(icon).with_size(px(26.))` (Sizable) or `.size_8()` (Styled); colour with `.text_color`.

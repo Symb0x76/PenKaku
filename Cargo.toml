@@ -25,19 +25,15 @@ penkaku-doc = { path = "crates/penkaku-doc" }
 penkaku-output = { path = "crates/penkaku-output" }
 penkaku-template = { path = "crates/penkaku-template" }
 penkaku-import = { path = "crates/penkaku-import" }
-aes = "0.8"
 base64 = "0.23.1"
-cbc = "0.1"
 clap = { version = "4.6.7", features = ["derive"] }
 env_logger = "0.11.11"
-hmac = "0.12"
 log = "0.4.35"
+# HTTP for local ESP3D boards.
 reqwest = { version = "0.13.5", default-features = false, features = [
     "blocking",
-    "json",
     "multipart",
     "query",
-    "rustls",
 ] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
@@ -59,8 +55,7 @@ proptest = "1.12"
 jieba-rs = "0.11"
 notify = "8.2"
 directories = "6"
-keyring = "4.2"
-# Font preview PNGs → ink masks. Same crate instance gpui already pulls in.
+# Icons and document images. Same crate instance gpui already pulls in.
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 
 # Dependencies (gpui, lyon, image, ...) are optimised in debug builds too: the debug build CI

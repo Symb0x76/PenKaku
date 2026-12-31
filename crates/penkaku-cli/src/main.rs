@@ -1,10 +1,12 @@
 mod fake_grbl;
 mod marks;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use penkaku_core::{api, calibration, config, handwriting, layout};
+use penkaku_core::font::library::{FontKey, FontLibrary};
+use penkaku_core::font::{Font, svg};
+use penkaku_core::{Error, Result, calibration, config, handwriting, layout};
 use penkaku_output as gcode;
 use penkaku_device::{discovery, esp3d, grbl, transport};
 use clap::{Parser, Subcommand};
@@ -50,51 +52,20 @@ enum Cmd {
         #[command(subcommand)]
         op: SdOp,
     },
-    /// Download one font and report why decryption fails, without printing secrets. Logs in with
-    /// the GUI's saved account and the password from the Windows credential store ("remember
-    /// password" in the GUI), or CHIXIE_ACCOUNT / CHIXIE_PASSWORD.
-    FontCheck {
-        /// One font id; omit with --all
-        #[arg(long)]
-        font_id: Option<i64>,
-        /// Check every collected font
-        #[arg(long)]
-        all: bool,
-        /// Send a heartbeat before fetching (as the GUI does every 60 s)
-        #[arg(long)]
-        heartbeat: bool,
-        /// Log in a second time (another client) before fetching with the first
-        #[arg(long)]
-        relogin: bool,
-        /// Wait this many seconds after login before fetching
-        #[arg(long, default_value_t = 0)]
-        wait: u64,
-    },
-    /// List fonts (login via CHIXIE_ACCOUNT / CHIXIE_PASSWORD env)
+    /// Show local font folders and list each SVG font's ID, name, character count and file
     Fonts {
-        /// Browse the full online catalog instead of just your collected fonts
-        #[arg(long)]
-        online: bool,
-        /// Only this page. Default: all pages until empty (online is 1-based).
-        #[arg(long)]
-        page: Option<i64>,
-        /// Filter online fonts by name substring
+        /// Filter by part of the font name
         #[arg(long, default_value = "")]
         search: String,
+        /// Print the characters in one local font, sorted by Unicode code point
+        #[arg(long, value_name = "ID", allow_negative_numbers = true, conflicts_with = "search")]
+        chars: Option<i64>,
     },
     /// Generate writing G-code from text; print to stdout or --out, optionally stream
     Write {
         text: String,
-        #[arg(long)]
-        font_id: Option<i64>,
-        /// Offline: decode a font from a saved encrypted blob + key file instead of login
-        #[arg(long, requires = "key_file")]
-        blob_file: Option<PathBuf>,
-        /// Offline: an already-decrypted glyph JSON file (e.g. the test fixture)
-        #[arg(long, conflicts_with_all = ["blob_file", "font_id"])]
-        font_json: Option<PathBuf>,
-        #[arg(long)]
-        key_file: Option<PathBuf>,
+        #[command(flatten)]
+        font: FontInput,
         #[arg(long)]
         out: Option<PathBuf>,
         /// mm per glyph unit (character size). Prefer --font-size, which uses the calibrated rule.
@@ -103,7 +74,7 @@ enum Cmd {
         /// ChiXie3 font size; sets mm per unit = size / 100 (verified by capture). Overrides --scale.
         #[arg(long)]
         font_size: Option<f32>,
-        /// Handwriting/deformation profile (TOML). Write a template with `chixie style-template`.
+        /// Handwriting/deformation profile (TOML). Write a template with `penkaku-cli style-template`.
         #[arg(long)]
         style: Option<PathBuf>,
         /// Override the style's random seed (same seed = same page)
@@ -139,11 +110,11 @@ enum Cmd {
         #[arg(long)]
         marks: Option<PathBuf>,
     },
-    /// Lay text out on a ruled A4 page and write it as PDF (导出 PDF; offline, glyph JSON font)
+    /// Lay text out on a ruled A4 page and write it as PDF (导出 PDF)
     Pdf {
         text: String,
-        #[arg(long)]
-        font_json: PathBuf,
+        #[command(flatten)]
+        font: FontInput,
         #[arg(long)]
         out: PathBuf,
         /// ChiXie3 font size
@@ -166,18 +137,18 @@ enum Cmd {
         #[arg(long)]
         marks: Option<PathBuf>,
     },
-    /// 字体几何标签: shape measures of glyph JSON fonts (aspect, slant, fill, ink, joined)
+    /// 字体几何标签: shape measures of SVG or glyph JSON fonts (aspect, slant, fill, ink, joined)
     FontTags {
         #[arg(required = true)]
         fonts: Vec<PathBuf>,
         #[arg(long)]
         json: bool,
     },
-    /// Write the same text in several glyph JSON fonts, one band each on an A4 PDF, to compare
+    /// Write the same text in several SVG or glyph JSON fonts, one band each on an A4 PDF, to compare
     CompareFonts {
         text: String,
-        /// Two or more glyph JSON fonts, top to bottom (repeat the flag)
-        #[arg(long = "font-json", required = true)]
+        /// Two or more SVG or glyph JSON fonts, top to bottom (repeat the flag)
+        #[arg(long = "font", visible_alias = "font-json", required = true)]
         fonts: Vec<PathBuf>,
         #[arg(long)]
         out: PathBuf,
@@ -191,8 +162,8 @@ enum Cmd {
         /// The exact text ChiXie3 wrote (whitespace is ignored)
         #[arg(long)]
         text: String,
-        #[arg(long)]
-        font_id: i64,
+        #[command(flatten)]
+        font: FontInput,
         /// Z value that means pen down in the capture
         #[arg(long, default_value_t = 2.0)]
         pen_down_z: f32,
@@ -200,7 +171,7 @@ enum Cmd {
     /// Print a style profile (ChiXie3 defaults, jitter on, deformation off) for `write --style`
     StyleTemplate,
     /// Convert ChiXie3's config.ini writing/deformation settings into a style profile
-    /// (only [WriteConfig] and [CharacterDeformation] are read; login data is ignored)
+    /// (only [WriteConfig] and [CharacterDeformation] are read)
     ImportStyle {
         /// Default: %USERPROFILE%\ChiXie3\conf\config.ini
         #[arg(long)]
@@ -338,6 +309,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn local_font_options_accept_signed_ids_and_a_single_source() {
+        let Cmd::Write { font, .. } = Cli::try_parse_from(["cli", "write", "A", "--font-id", "-123"]).unwrap().cmd else { panic!() };
+        assert_eq!(font.font_id, Some(-123));
+        let Cmd::Fonts { chars, .. } = Cli::try_parse_from(["cli", "fonts", "--chars", "-123"]).unwrap().cmd else { panic!() };
+        assert_eq!(chars, Some(-123));
+        assert!(Cli::try_parse_from(["cli", "write", "A", "--font", "my.svg", "--font-id", "123"]).is_err());
+        assert!(Cli::try_parse_from(["cli", "write", "A"]).is_err());
+    }
+
+    #[test]
+    fn json_font_alias_keeps_the_original_character_set() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../penkaku-core/tests/fixtures/font_fixture.json");
+        let Cmd::Write { font, .. } = Cli::try_parse_from(["cli", "write", "A", "--font-json", path]).unwrap().cmd else { panic!() };
+        assert_eq!(font_chars(&font.load().unwrap()), ".A你好");
+    }
+
+    #[test]
+    fn local_svg_has_the_same_characters_by_id_and_by_path() {
+        let dir = std::env::temp_dir().join(format!("penkaku-cli-font-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("sample.svg");
+        let svg = r#"<svg><font><glyph unicode="汉" d="M0 1 L1 2"/><glyph unicode="A" d="M2 1 L1 3"/></font></svg>"#;
+        std::fs::write(&path, svg).unwrap();
+        let library = FontLibrary::new(dir.clone(), vec![]);
+        let id = library.scan()[0].key.local_id();
+        assert!(id < 0);
+        assert_eq!(font_chars(&read_font(&path).unwrap()), "A汉");
+        assert_eq!(font_chars(&load_local_font(&library, id).unwrap()), "A汉");
+        assert!(load_local_font(&library, 1).is_err());
+        std::fs::write(&path, r#"<svg><font><glyph unicode="AB" d="M0 1 L1 2"/></font></svg>"#).unwrap();
+        assert!(read_font(&path).is_err());
+        assert!(load_local_font(&library, library.scan()[0].key.local_id()).is_err());
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn write_travels_to_the_remembered_origin_unless_zeroing_here() {
         let body = "G1G90 Z0 F8000\nG0 X10.000 Y50.000\n".to_string();
         assert_eq!(job_gcode(body.clone(), false), "G1G90 Z0 F8000\nG90G0 X0Y0\nG0 X10.000 Y50.000\n");
@@ -385,15 +393,73 @@ mod tests {
     }
 }
 
-fn api_login() -> penkaku_core::Result<api::Client> {
-    let account = std::env::var("CHIXIE_ACCOUNT")
-        .map_err(|_| penkaku_core::Error::Api("set CHIXIE_ACCOUNT".into()))?;
-    let password = std::env::var("CHIXIE_PASSWORD")
-        .map_err(|_| penkaku_core::Error::Api("set CHIXIE_PASSWORD".into()))?;
-    let mut c = api::Client::new()?;
-    let l = c.login(&account, &password)?;
-    eprintln!("logged in as {} ({})", l.username, l.role_code);
-    Ok(c)
+#[derive(clap::Args)]
+#[group(required = true, multiple = false)]
+struct FontInput {
+    /// Local ID from `penkaku-cli fonts`
+    #[arg(long, allow_negative_numbers = true)]
+    font_id: Option<i64>,
+    /// Path to an SVG font or a glyph JSON file
+    #[arg(long, visible_alias = "font-json", value_name = "FILE")]
+    font: Option<PathBuf>,
+}
+
+impl FontInput {
+    fn load(&self) -> Result<Font> {
+        match (&self.font, self.font_id) {
+            (Some(path), _) => read_font(path),
+            (_, Some(id)) => load_local_font(&font_library()?, id),
+            _ => unreachable!("clap requires a font file or ID"),
+        }
+    }
+}
+
+fn read_font(path: &Path) -> Result<Font> {
+    if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("svg")) {
+        Ok(svg::read_file(path)?.0)
+    } else {
+        Font::from_json(&std::fs::read(path)?)
+    }
+}
+
+fn font_library() -> Result<FontLibrary> {
+    Ok(config::Settings::load(&config::Settings::default_path()?)?.fonts.library())
+}
+
+fn load_local_font(library: &FontLibrary, id: i64) -> Result<Font> {
+    let entry = library.find(&FontKey::from_local_id(id)).ok_or_else(|| {
+        Error::Font(format!("local font {id} not found. Run `penkaku-cli fonts` to see the folders and available IDs."))
+    })?;
+    Ok(entry.load()?.0)
+}
+
+fn font_chars(font: &Font) -> String {
+    let mut chars: Vec<_> = font.glyphs.keys().copied().collect();
+    chars.sort_unstable();
+    let mut text = String::new();
+    for ch in chars {
+        if ch.is_control() {
+            text.extend(ch.escape_debug());
+        } else {
+            text.push(ch);
+        }
+    }
+    text
+}
+
+fn list_fonts(library: &FontLibrary, search: &str) {
+    println!("Place single-line .svg fonts in {}", library.default_dir.display());
+    for dir in &library.extra_dirs {
+        println!("Also scanning {}", dir.display());
+    }
+    let search = search.to_lowercase();
+    println!("ID\tName\tReported characters\tFile");
+    for entry in library.scan() {
+        let name = entry.display_name();
+        if search.is_empty() || name.to_lowercase().contains(&search) {
+            println!("{}\t{}\t{}\t{}", entry.key.local_id(), name, entry.chars, entry.path.display());
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -465,75 +531,12 @@ fn main() -> penkaku_core::Result<()> {
             };
             println!("{out}");
         }
-        Cmd::FontCheck { font_id, all, heartbeat, relogin, wait } => {
-            let settings = penkaku_core::config::Settings::default_path()
-                .and_then(|p| penkaku_core::config::Settings::load(&p))
-                .unwrap_or_default();
-            let account = std::env::var("CHIXIE_ACCOUNT").ok().or(settings.account).ok_or_else(|| {
-                penkaku_core::Error::Api("no saved account: log in once in the GUI, or set CHIXIE_ACCOUNT".into())
-            })?;
-            let password = match std::env::var("CHIXIE_PASSWORD").ok() {
-                Some(p) => p,
-                None => penkaku_core::credentials::load(&account)?.ok_or_else(|| {
-                    penkaku_core::Error::Api("no saved password: tick 记住密码 in the GUI, or set CHIXIE_PASSWORD".into())
-                })?,
-            };
-            let mut c = api::Client::new()?;
-            let l = c.login(&account, &password)?;
-            eprintln!("logged in as {} ({})", l.username, l.role_code);
-            if wait > 0 {
-                std::thread::sleep(std::time::Duration::from_secs(wait));
+        Cmd::Fonts { search, chars } => {
+            let library = font_library()?;
+            match chars {
+                Some(id) => println!("{}", font_chars(&load_local_font(&library, id)?)),
+                None => list_fonts(&library, &search),
             }
-            if heartbeat {
-                c.heartbeat()?;
-                eprintln!("heartbeat ok");
-            }
-            if relogin {
-                let mut other = api::Client::new()?;
-                other.login(&account, &password)?;
-                eprintln!("second login ok");
-            }
-            let ids: Vec<(i64, String)> = if all {
-                c.collected_fonts(0)?.into_iter().map(|f| (f.id, f.font_name)).collect()
-            } else {
-                let id = font_id.ok_or_else(|| penkaku_core::Error::Api("give --font-id N or --all".into()))?;
-                vec![(id, String::new())]
-            };
-            for (id, name) in ids {
-                match c.font(id) {
-                    Ok(f) => println!("font {id} {name}: OK, {} glyphs", f.glyphs.len()),
-                    Err(e) => println!("font {id} {name}: {e}"),
-                }
-            }
-        }
-        Cmd::Fonts { online, page, search } => {
-            let c = api_login()?;
-            // Online catalog is 1-based; collected is one page (0).
-            let fetch = |p: i64| if online { c.online_fonts(p, &search) } else { c.collected_fonts(p) };
-            let mut printed = 0;
-            let mut emit = |batch: Vec<penkaku_core::api::FontInfo>| {
-                for f in &batch {
-                    println!("{}\t{}\t{} chars", f.id, f.font_name, f.character_number);
-                }
-                printed += batch.len();
-                batch.len()
-            };
-            match (page, online) {
-                (Some(p), _) => {
-                    emit(fetch(p)?);
-                }
-                (None, false) => {
-                    emit(fetch(0)?);
-                }
-                (None, true) => {
-                    for p in 1..500 {
-                        if emit(fetch(p)?) == 0 {
-                            break;
-                        }
-                    }
-                }
-            }
-            eprintln!("{printed} fonts");
         }
         Cmd::ImportStyle { from } => {
             let path = match from {
@@ -590,7 +593,7 @@ fn main() -> penkaku_core::Result<()> {
         Cmd::FontTags { fonts, json } => {
             let mut rows = Vec::new();
             for path in &fonts {
-                let tags = penkaku_core::font::Font::from_json(&std::fs::read(path)?)?.geometry_tags();
+                let tags = read_font(path)?.geometry_tags();
                 rows.push(serde_json::json!({ "font": path.display().to_string(), "tags": tags }));
                 if !json {
                     match tags {
@@ -613,7 +616,7 @@ fn main() -> penkaku_core::Result<()> {
             }
         }
         Cmd::CompareFonts { text, fonts, out, font_size } => {
-            let loaded = fonts.iter().map(|p| Ok(penkaku_core::font::Font::from_json(&std::fs::read(p)?)?.with_composed_symbols())).collect::<penkaku_core::Result<Vec<_>>>()?;
+            let loaded = fonts.iter().map(|p| Ok(read_font(p)?.with_composed_symbols())).collect::<penkaku_core::Result<Vec<_>>>()?;
             let mut settings = penkaku_core::config::Settings::default();
             settings.page.font_size = font_size;
             let (doc, cut) = compare_sheet(&text, &loaded, &settings);
@@ -641,9 +644,9 @@ fn main() -> penkaku_core::Result<()> {
             s.handwriting.seed = 1;
             print!("{}", s.to_toml());
         }
-        Cmd::Calibrate { capture, text, font_id, pen_down_z } => {
+        Cmd::Calibrate { capture, text, font, pen_down_z } => {
             let strokes = calibration::parse_strokes(&std::fs::read_to_string(capture)?, pen_down_z);
-            let font = api_login()?.font(font_id)?;
+            let font = font.load()?;
             let f = calibration::fit(&strokes, &text, &font)?;
             println!("mm_per_unit\t{:.5}", f.mm_per_unit);
             println!("rms_mm\t{:.4}", f.rms);
@@ -656,8 +659,8 @@ fn main() -> penkaku_core::Result<()> {
                 println!("{}\t{:.3}\t{:.3}\t{adv}\t{:.4}", p.ch, p.offset.0, p.offset.1, p.rms);
             }
         }
-        Cmd::Pdf { text, font_json, out, font_size, rows, no_ink, no_background, json, marks } => {
-            let font = penkaku_core::font::Font::from_json(&std::fs::read(&font_json)?)?.with_composed_symbols();
+        Cmd::Pdf { text, font, out, font_size, rows, no_ink, no_background, json, marks } => {
+            let font = font.load()?.with_composed_symbols();
             let mut settings = penkaku_core::config::Settings::default();
             settings.page.font_size = font_size;
             let ruling = layout::Ruling::Rows { rows: (rows, rows), columns: 1, column_gap: 0.0, widths: vec![], band: None, upper: false, dashed: false, divider: false };
@@ -670,26 +673,12 @@ fn main() -> penkaku_core::Result<()> {
             }
         }
         Cmd::Write {
-            text, font_id, blob_file, key_file, font_json, out, scale, font_size, style, seed, no_jitter, deform, origin_x, origin_y, zero, port, ip, json, dry_run, marks,
+            text, font, out, scale, font_size, style, seed, no_jitter, deform, origin_x, origin_y, zero, port, ip, json, dry_run, marks,
         } => {
             if json && !dry_run && out.is_none() && port.is_none() && ip.is_none() {
                 return Err(penkaku_core::Error::Config("--json needs --out, --dry-run or a device: the G-code would share stdout".into()));
             }
-            let font = match (blob_file, key_file) {
-                _ if font_json.is_some() => {
-                    penkaku_core::font::Font::from_json(&std::fs::read(font_json.as_deref().unwrap())?)?.with_composed_symbols()
-                }
-                (Some(bf), Some(kf)) => {
-                    let blob = std::fs::read_to_string(bf)?;
-                    let key = std::fs::read_to_string(kf)?;
-                    penkaku_core::font::Font::from_encrypted(blob.trim(), key.trim())?
-                }
-                _ => {
-                    let id = font_id.ok_or_else(|| penkaku_core::Error::Api("--font-id required".into()))?;
-                    let c = api_login()?;
-                    c.font(id)?
-                }
-            };
+            let font = font.load()?.with_composed_symbols();
             eprintln!("font: {} glyphs", font.glyphs.len());
             let file = style.as_deref().map(handwriting::StyleFile::load).transpose()?;
             let resolved = handwriting::resolve(file, seed, no_jitter, deform);

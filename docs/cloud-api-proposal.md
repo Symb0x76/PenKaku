@@ -1,5 +1,7 @@
 # PenKaku cloud API proposal (templates and parameter sync)
 
+> Historical context only. PenKaku has retired the account and cloud service plans. See the [current README](../README.md) for local fonts and CLI usage.
+
 Status: proposal for the backend team, 2026-11-08. Background: ChiXie3 has no working template
 library backend, and its only sync call is `config/font_config` (4 font ids + 2 numbers, see
 [server-api.md](server-api.md)). PenKaku needs a template library and a full settings profile.

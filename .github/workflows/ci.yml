@@ -30,14 +30,14 @@ jobs:
 
     - uses: Swatinem/rust-cache@v2
 
-    # gpui needs X11/Wayland/Vulkan headers on Linux; serialport needs libudev; keyring needs
-    # D-Bus; Mesa's software Vulkan driver lets the GUI autotest run under xvfb.
+    # gpui needs X11/Wayland/Vulkan headers on Linux; serialport needs libudev.
+    # Mesa's software Vulkan driver lets the GUI autotest run under xvfb.
     - name: Linux system packages
       if: runner.os == 'Linux'
       run: |
         sudo apt-get update
         sudo apt-get install -y --no-install-recommends \
-          pkg-config libudev-dev libdbus-1-dev libfontconfig-dev libfreetype-dev \
+          pkg-config libudev-dev libfontconfig-dev libfreetype-dev \
           libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev \
           libvulkan-dev mesa-vulkan-drivers libzstd-dev xvfb
 
@@ -63,7 +63,7 @@ jobs:
         path: sample-${{ runner.os }}.pdf
         if-no-files-found: error
 
-    # Scripted GUI run against the fake backend and simulated Grbl (see crates/penkaku-gui/src/main.rs).
+    # Scripted GUI run against the local fixture font and simulated Grbl (see crates/penkaku-gui/src/autotest.rs).
     # Non-blocking until it has passed on each runner once (GPU/display availability differs).
     - name: GUI autotest
       continue-on-error: true
@@ -73,6 +73,7 @@ jobs:
       run: |
         if [ "$RUNNER_OS" = "Linux" ]; then run="xvfb-run -a"; else run=""; fi
         $run ./target/debug/penkaku${{ runner.os == 'Windows' && '.exe' || '' }} | tee autotest.log
+        grep -qF 'AUTOTEST_START editor_up=true chars=Some(".A你好")' autotest.log
         grep -q 'AUTOTEST_DOCX round_trip=true' autotest.log
         grep -q 'AUTOTEST_DEVICE connected=Some("模拟设备") pages_done=2/2 sheet_card=Some(((0, 1), 1)) jog_zero_while_waiting=true card_after_last=None recoveries=0 outcome=Some(Done)' autotest.log
         grep -q 'AUTOTEST_RESUME from=Some(.*) next_page=Some(1) outcome=Some(Done)' autotest.log
@@ -83,7 +84,7 @@ jobs:
         grep -q 'AUTOTEST_TUNE preview=true font_key=true bigger=true' autotest.log
         grep -q 'AUTOTEST_OUTPUT pens=2 serpentine=true rotated=true' autotest.log
         grep -q 'AUTOTEST_TABLE tab=true cells=4 overflow_fixed=true batch_pages=30 docx=true' autotest.log
-        grep -q 'AUTOTEST_INLINE_TABLE cells=9 frame=8 docx=true restored=true' autotest.log
+        grep -q 'AUTOTEST_INLINE_TABLE cells=9 frame=8 unframed=0 docx=true restored=true' autotest.log
         grep -q 'AUTOTEST_DIAGRAM drawn=true errors=0 in_gcode=true docx=true' autotest.log
         grep -qF 'AUTOTEST_DETECT pdf_cells=Some([10]) photo_cells=Some([14]) background=true' autotest.log
         grep -q 'AUTOTEST_LIBRARY roundtrip=true background=true gallery=true' autotest.log
@@ -132,8 +133,8 @@ jobs:
         path: ${{ runner.os == 'Windows' && 'penkaku-debug-Windows.zip' || format('penkaku-debug-{0}.tar.gz', runner.os) }}
         if-no-files-found: error
 
-    # Portable release build: optimised binaries plus a `portable` marker, so settings, fonts
-    # and templates go to a `data` folder beside the program (next to penkaku.app on macOS).
+    # Portable release build: optimised binaries plus a `portable` marker, so settings and
+    # drafts go to a `data` folder beside the program (next to penkaku.app on macOS).
     # Fat LTO is slow, so only for version tags.
     - name: Build release
       if: env.TAGGED == 'true'

@@ -5,7 +5,7 @@
 //!
 //! System TTF/OTF fonts are deliberately not scanned: they are filled outlines, not pen strokes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -19,7 +19,7 @@ use super::svg::{self, FontMeta, FontSource};
 use crate::font_store::FontStore;
 use crate::{Error, Result};
 
-/// Identifies a font across folders and machines: `cloud:<id>` for a ChiXie cloud font, else
+/// Identifies a font across folders and machines: `cloud:<id>` for a local SVG with a ChiXie ID, else
 /// `sha:<12 hex>` of the file's bytes (the same file is the same font wherever it sits).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -44,7 +44,7 @@ impl FontKey {
     }
 
     pub fn from_local_id(id: i64) -> Self {
-        if id >= 0 { Self::cloud(id) } else { Self(format!("sha:{:012x}", -id)) }
+        if id >= 0 { Self::cloud(id) } else { Self(format!("sha:{:012x}", id.unsigned_abs())) }
     }
 
     fn of(meta: &FontMeta, bytes: &[u8]) -> Self {
@@ -76,6 +76,28 @@ pub struct LibEntry {
     pub copies: Vec<PathBuf>,
 }
 
+impl LibEntry {
+    pub fn display_name(&self) -> std::borrow::Cow<'_, str> {
+        if self.meta.name.is_empty() {
+            self.path.file_stem().unwrap_or_default().to_string_lossy()
+        } else {
+            self.meta.name.as_str().into()
+        }
+    }
+
+    /// Load the first readable copy from this scan, without rescanning the library.
+    pub fn load(&self) -> Result<(Font, FontMeta)> {
+        let mut last = svg::read_file(&self.path);
+        for path in &self.copies {
+            if last.is_ok() {
+                return last;
+            }
+            last = svg::read_file(path);
+        }
+        last
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct FontLibrary {
     pub default_dir: PathBuf,
@@ -102,6 +124,12 @@ impl FontLibrary {
     /// Every font in every folder, sorted by name; a font found twice is listed once with its
     /// other copies. Unreadable files are skipped.
     pub fn scan(&self) -> Vec<LibEntry> {
+        let mut fonts: Vec<_> = self.scan_by_key().into_values().collect();
+        fonts.sort_by(|a, b| a.meta.name.cmp(&b.meta.name).then_with(|| a.key.cmp(&b.key)));
+        fonts
+    }
+
+    fn scan_by_key(&self) -> BTreeMap<FontKey, LibEntry> {
         let mut by_key: BTreeMap<FontKey, LibEntry> = BTreeMap::new();
         for dir in self.dirs() {
             for path in svg_files(dir) {
@@ -114,34 +142,28 @@ impl FontLibrary {
                 }
             }
         }
-        let mut v: Vec<LibEntry> = by_key.into_values().collect();
-        v.sort_by(|a, b| a.meta.name.cmp(&b.meta.name).then_with(|| a.key.cmp(&b.key)));
-        v
+        by_key
     }
 
     pub fn find(&self, key: &FontKey) -> Option<LibEntry> {
-        self.scan().into_iter().find(|e| &e.key == key)
+        self.scan_by_key().remove(key)
     }
 
     /// Load a font's glyphs (from its first copy that parses).
     pub fn load(&self, key: &FontKey) -> Result<(Font, FontMeta)> {
-        let e = self.find(key).ok_or_else(|| Error::Font(format!("font {key} is not in the library")))?;
-        let mut last = Error::Font(format!("font {key}: no readable copy"));
-        for p in std::iter::once(&e.path).chain(&e.copies) {
-            match std::fs::read(p).map_err(Error::from).and_then(|b| svg::read(&b)) {
-                Ok(f) => return Ok(f),
-                Err(err) => last = err,
-            }
-        }
-        Err(last)
+        self.find(key).ok_or_else(|| Error::Font(format!("font {key} is not in the library")))?.load()
     }
 
-    /// Save a downloaded cloud font into the default folder as `<name>.svg` (replacing an older
-    /// copy of the same font there). Returns the file.
+    /// Store a local font as `<name>.svg`, preserving its original ChiXie ID for existing documents.
     pub fn save_cloud(&self, id: i64, name: &str, font: &Font) -> Result<PathBuf> {
+        let existing = svg_files(&self.default_dir).into_iter().find(|p| {
+            scan_file(p).is_some_and(|(key, ..)| key.cloud_id() == Some(id))
+        });
+        self.write_cloud(id, name, font, existing)
+    }
+
+    fn write_cloud(&self, id: i64, name: &str, font: &Font, existing: Option<PathBuf>) -> Result<PathBuf> {
         let meta = FontMeta { name: name.to_string(), source: FontSource::Cloud { id } };
-        let key = FontKey::cloud(id);
-        let existing = svg_files(&self.default_dir).into_iter().find(|p| std::fs::read(p).ok().and_then(|b| svg::read_meta(&b).map(|(m, _)| FontKey::of(&m, &b))).as_ref() == Some(&key));
         let path = existing.unwrap_or_else(|| unique_path(&self.default_dir, name, Some(id)));
         write_atomic(&path, svg::write(font, &meta).as_bytes())?;
         Ok(path)
@@ -150,11 +172,12 @@ impl FontLibrary {
     /// Copy `.svg` font files, or the `.svg` files inside `.zip` archives, into the default folder.
     /// Files that are not SVG fonts are skipped. Returns the keys of the imported fonts.
     pub fn import(&self, paths: &[PathBuf]) -> Result<Vec<FontKey>> {
+        let mut known: BTreeSet<_> = self.scan_by_key().into_keys().collect();
         let mut keys = Vec::new();
         let mut add = |name: &str, bytes: Vec<u8>| -> Result<()> {
             let Some((meta, _)) = svg::read_meta(&bytes) else { return Ok(()) };
             let key = FontKey::of(&meta, &bytes);
-            if self.find(&key).is_none() {
+            if known.insert(key.clone()) {
                 let stem = Path::new(name).file_stem().and_then(|s| s.to_str()).unwrap_or("font");
                 write_atomic(&unique_path(&self.default_dir, stem, None), &bytes)?;
             }
@@ -186,8 +209,12 @@ impl FontLibrary {
 
     /// Export fonts: one font to `dest` as an `.svg`; several (or a `.zip` dest) as a ZIP.
     pub fn export(&self, keys: &[FontKey], dest: &Path) -> Result<()> {
-        let all = self.scan();
-        let files: Vec<&LibEntry> = keys.iter().filter_map(|k| all.iter().find(|e| &e.key == k)).collect();
+        let all = self.scan_by_key();
+        // Resolve every requested key before touching the destination. A missing font
+        // must not turn a single SVG export into an empty ZIP or silently shorten a batch.
+        let files = keys.iter().map(|key| {
+            all.get(key).ok_or_else(|| Error::Font(format!("font {key} is not in the library")))
+        }).collect::<Result<Vec<_>>>()?;
         let zipped = dest.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("zip"));
         if let ([one], false) = (files.as_slice(), zipped) {
             std::fs::copy(&one.path, dest)?;
@@ -195,7 +222,7 @@ impl FontLibrary {
         }
         let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         let opt = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-        let mut names = Vec::new();
+        let mut names = BTreeSet::new();
         for e in files {
             let base = e.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
             let mut name = base.clone();
@@ -207,7 +234,7 @@ impl FontLibrary {
             }
             z.start_file(&name, opt).map_err(|e| Error::Font(format!("zip: {e}")))?;
             z.write_all(&std::fs::read(&e.path)?)?;
-            names.push(name);
+            names.insert(name);
         }
         let bytes = z.finish().map_err(|e| Error::Font(format!("zip: {e}")))?.into_inner();
         write_atomic(dest, &bytes)
@@ -254,10 +281,15 @@ impl FontLibrary {
             return Ok(0);
         }
         let store = FontStore::new(old_dir.to_path_buf());
+        // Scan the writable folder once. Shared copies must never be overwritten.
+        let local = Self::new(self.default_dir.clone(), Vec::new());
+        let mut paths: BTreeMap<_, _> = local.scan_by_key().into_values()
+            .filter_map(|e| Some((e.key.cloud_id()?, e.path))).collect();
         let mut n = 0;
         for f in store.list() {
             if let Ok(font) = store.load(f.id) {
-                self.save_cloud(f.id, &f.name, &font)?;
+                let path = self.write_cloud(f.id, &f.name, &font, paths.remove(&f.id))?;
+                paths.insert(f.id, path);
                 n += 1;
             }
         }
@@ -276,19 +308,21 @@ impl FontLibrary {
 /// Key, metadata and char count of one file. Our files carry all three in `<metadata>` at the
 /// top, so only the first 64 KB is read; other fonts are read whole (their key is a hash).
 fn scan_file(path: &Path) -> Option<(FontKey, FontMeta, usize)> {
-    let mut head = Vec::with_capacity(64 * 1024);
-    std::fs::File::open(path).ok()?.take(64 * 1024).read_to_end(&mut head).ok()?;
-    let valid = match std::str::from_utf8(&head) {
-        Ok(_) => head.len(),
-        Err(e) => e.valid_up_to(),
-    };
-    if let Some((meta, chars)) = svg::read_meta(&head[..valid])
-        && let FontSource::Cloud { id } = meta.source
-        && chars > 0
-    {
-        return Some((FontKey::cloud(id), meta, chars));
+    const HEADER: usize = 64 * 1024;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::with_capacity(HEADER);
+    (&mut file).take(HEADER as u64).read_to_end(&mut bytes).ok()?;
+    if bytes.len() == HEADER {
+        // The prefix may end inside a multibyte character.
+        let valid = std::str::from_utf8(&bytes).map_or_else(|e| e.valid_up_to(), str::len);
+        if let Some((meta, chars)) = svg::read_meta(&bytes[..valid])
+            && let FontSource::Cloud { id } = meta.source
+            && chars > 0
+        {
+            return Some((FontKey::cloud(id), meta, chars));
+        }
+        file.read_to_end(&mut bytes).ok()?;
     }
-    let bytes = std::fs::read(path).ok()?;
     let (meta, chars) = svg::read_meta(&bytes)?;
     Some((FontKey::of(&meta, &bytes), meta, chars))
 }
@@ -390,6 +424,7 @@ mod tests {
             assert_eq!(FontKey::from_local_id(k.local_id()), k);
         }
         assert!(FontKey("sha:00ab12ff3c4d".into()).local_id() < 0);
+        assert_eq!(FontKey::from_local_id(i64::MIN).0, "sha:8000000000000000");
     }
 
     #[test]
@@ -412,6 +447,34 @@ mod tests {
         lib.save_cloud(7, "雅/体?", &font('好')).unwrap();
         assert_eq!(svg_files(&a).len(), 1);
         assert!(lib.load(&FontKey::cloud(7)).unwrap().0.get('好').is_some());
+        // A previously scanned entry still falls back to the extra folder if its first copy disappears.
+        std::fs::remove_file(p).unwrap();
+        assert_eq!(cloud.load().unwrap().0, font('你'));
+    }
+
+    #[test]
+    fn imported_key_and_count_include_glyphs_after_the_header() {
+        let dir = tmp("large-svg");
+        let path = dir.join("large.svg");
+        let mut text = String::from("<svg><font><glyph unicode='A'/>");
+        text.push_str(&" ".repeat(65535 - text.len()));
+        text.push_str("汉<glyph unicode='B'/></font></svg>");
+        std::fs::write(&path, &text).unwrap();
+        let (key, meta, chars) = scan_file(&path).unwrap();
+        assert_eq!(chars, 2);
+        assert_eq!(key, FontKey::of(&meta, text.as_bytes()));
+    }
+
+    #[test]
+    fn skips_copies_with_no_usable_glyphs() {
+        let (a, b) = (tmp("empty-a"), tmp("empty-b"));
+        let lib = FontLibrary::new(a, vec![b.clone()]);
+        let path = lib.save_cloud(7, "空", &Font::default()).unwrap();
+        assert!(lib.load(&FontKey::cloud(7)).is_err());
+        let extra = FontLibrary::new(b, vec![]);
+        extra.save_cloud(7, "有效", &font('好')).unwrap();
+        assert_eq!(lib.load(&FontKey::cloud(7)).unwrap().0, font('好'));
+        assert!(path.exists());
     }
 
     #[test]
@@ -420,13 +483,16 @@ mod tests {
         let lib = FontLibrary::new(lib_dir.clone(), vec![]);
         let one = imported(&src, "one.svg", '一');
         let two = imported(&src, "two.svg", '二');
-        let keys = lib.import(&[one.clone(), two]).unwrap();
-        assert_eq!(keys.len(), 2);
+        let keys = lib.import(&[one.clone(), two, one.clone()]).unwrap();
+        assert_eq!(keys.len(), 3);
+        assert_eq!(keys[0], keys[2]);
+        assert_eq!(svg_files(&lib_dir).len(), 2);
+        let keys = &keys[..2];
         // Importing the same file again adds nothing.
         lib.import(&[one]).unwrap();
         assert_eq!(svg_files(&lib_dir).len(), 2);
         let zip = out.join("fonts.zip");
-        lib.export(&keys, &zip).unwrap();
+        lib.export(keys, &zip).unwrap();
         let other = FontLibrary::new(tmp("imp-other"), vec![]);
         assert_eq!(other.import(&[zip]).unwrap().len(), 2);
         assert_eq!(other.scan().iter().map(|e| e.key.clone()).collect::<Vec<_>>().len(), 2);
@@ -435,6 +501,10 @@ mod tests {
         assert!(svg::read_meta(&std::fs::read(&single).unwrap()).is_some());
         assert!(lib.remove(&keys[0]).unwrap());
         assert_eq!(lib.scan().len(), 1);
+        let before = std::fs::read(&single).unwrap();
+        assert!(lib.export(&keys[..1], &single).is_err());
+        assert!(lib.export(keys, &single).is_err());
+        assert_eq!(std::fs::read(&single).unwrap(), before);
     }
 
     #[test]
@@ -457,8 +527,16 @@ mod tests {
         let old = root.join("fonts");
         let store = FontStore::new(old.clone());
         store.save(5, "旧字体", &font('旧')).unwrap();
-        let lib = FontLibrary::new(root.join("lib"), vec![]);
-        assert_eq!(lib.migrate_store(&old).unwrap(), 1);
+        store.save(6, "旧字体", &font('新')).unwrap();
+        let extra = FontLibrary::new(root.join("extra"), vec![]);
+        let shared = extra.save_cloud(6, "共享字体", &font('共')).unwrap();
+        let lib = FontLibrary::new(root.join("lib"), vec![extra.default_dir]);
+        let existing = lib.save_cloud(5, "已有字体", &font('样')).unwrap();
+        assert_eq!(lib.migrate_store(&old).unwrap(), 2);
+        assert_eq!(svg_files(&lib.default_dir).len(), 2);
+        assert_eq!(svg::read_file(&existing).unwrap().0, font('旧'));
+        assert_eq!(svg::read_file(&shared).unwrap().0, font('共'));
+        assert_eq!(lib.load(&FontKey::cloud(6)).unwrap().0, font('新'));
         assert!(!old.exists() && root.join("fonts.migrated").exists());
         assert_eq!(lib.load(&FontKey::cloud(5)).unwrap().1.name, "旧字体");
         assert_eq!(lib.migrate_store(&old).unwrap(), 0, "nothing left to migrate");

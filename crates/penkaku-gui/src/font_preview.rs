@@ -97,40 +97,43 @@ pub fn preview(p: Arc<FontPreview>, height: f32, color: Hsla) -> impl IntoElemen
     .flex_shrink_0()
 }
 
-/// The best preview of font `id` that fits `max_w`×`max_h` px: its own strokes when downloaded,
-/// else the server's preview image; `None` while neither is available.
+/// Only keep lightweight data for browsing. Glyph coverage comes from the parsed SVG,
+/// before per-font fixes and automatic math/arrow composition.
+#[derive(Default)]
+pub struct FontSummary {
+    preview: Option<Arc<FontPreview>>,
+    pub geometry: Option<penkaku_core::font::tags::GeometryTags>,
+    pub chars: Vec<char>,
+}
+
+impl FontSummary {
+    pub fn new(font: &Font, name: &str) -> Self {
+        let mut chars: Vec<_> = font.glyphs.keys().copied().collect();
+        chars.sort_unstable();
+        Self { preview: FontPreview::new(font, name).map(Arc::new), geometry: font.geometry_tags(), chars }
+    }
+}
+
 pub fn face(id: i64, max_h: f32, max_w: f32, cx: &App) -> Option<AnyElement> {
-    let st = cx.global::<crate::state::AppState>();
-    if let Some(p) = st.previews.get(&id) {
-        let h = max_h.min(max_w * EM_UNITS / p.width.max(0.1));
-        return Some(preview(p.clone(), h, cx.theme().foreground).into_any_element());
-    }
-    match st.cloud_previews.get(&id) {
-        Some(crate::cloud_preview::CloudPreview::Ready(im)) => {
-            // The server image has a little margin around the ink, so give it a bit more room.
-            let h = (max_h * 1.15).min(max_w / im.aspect);
-            Some(img(im.for_theme(cx)).h(px(h)).w(px(h * im.aspect)).flex_shrink_0().into_any_element())
-        }
-        _ => None,
-    }
+    let p = cx.global::<crate::state::AppState>().font_summaries.get(&id)?.preview.as_ref()?;
+    let h = max_h.min(max_w * EM_UNITS / p.width.max(0.1));
+    Some(preview(p.clone(), h, cx.theme().foreground).into_any_element())
 }
 
 /// Value of the picker's first entry, which opens 字体库 instead of choosing a font.
 pub const FONT_LIBRARY: i64 = i64::MIN;
 
-/// One entry of the font picker: downloaded fonts with their preview, cloud fonts by name.
+/// One entry of the font picker: a local font or the library shortcut.
 #[derive(Clone)]
 pub struct FontItem {
     pub id: i64,
     pub name: SharedString,
-    /// Collected on the server but not downloaded yet (login needed to use it).
-    pub cloud: bool,
 }
 
 impl FontItem {
     /// The 字体库… entry at the top of the picker.
     pub fn library() -> Self {
-        Self { id: FONT_LIBRARY, name: "字体库…".into(), cloud: false }
+        Self { id: FONT_LIBRARY, name: "字体库…".into() }
     }
 }
 
@@ -141,7 +144,7 @@ impl SelectItem for FontItem {
     type Value = i64;
 
     fn title(&self) -> SharedString {
-        if self.cloud { format!("{}（云端）", self.name).into() } else { self.name.clone() }
+        self.name.clone()
     }
 
     fn value(&self) -> &i64 {
@@ -161,7 +164,7 @@ impl SelectItem for FontItem {
                 .text_color(fg)
                 .child(Icon::new(IconName::Type).with_size(px(15.)))
                 .child(div().flex_1().child(self.name.clone()))
-                .child(div().text_xs().text_color(muted).child("浏览、下载、导入"));
+                .child(div().text_xs().text_color(muted).child("查看字符、导入字体"));
         }
         h_flex()
             .w_full()
@@ -173,16 +176,6 @@ impl SelectItem for FontItem {
                     .child(div().w(px(FACE_W)).flex_shrink_0().child(f))
                     .child(div().flex_1().truncate().text_xs().text_color(muted).child(self.name.clone())),
                 None => el.child(div().flex_1().text_color(fg).child(self.name.clone())),
-            })
-            .when(self.cloud, |el| {
-                el.child(
-                    h_flex()
-                        .gap_1()
-                        .text_xs()
-                        .text_color(muted)
-                        .child(Icon::new(IconName::Download).with_size(px(12.)))
-                        .child("云端"),
-                )
             })
     }
 }

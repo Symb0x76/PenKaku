@@ -1,8 +1,7 @@
 //! 文件 Backstage (Word's File view): a full-window page with a coloured navigation column
-//! (← 返回, 新建, 打开, 保存, 另存为, 导出, 模板管理, 账户, 选项) and the chosen page beside it.
+//! (← 返回, 新建, 打开, 保存, 另存为, 导出, 模板管理, 选项) and the chosen page beside it.
 //! Esc or ← returns to the document.
 
-use penkaku_core::session::Command;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -20,23 +19,39 @@ pub enum Stage {
     Open,
     Export,
     Templates,
-    Account,
     Options,
 }
 
 /// Navigation entries; `None` stage = an action (保存 / 另存为) that runs at once.
-const NAV: [(&str, IconName, Option<Stage>); 8] = [
+const NAV: [(&str, IconName, Option<Stage>); 7] = [
     ("新建", IconName::FilePlus, Some(Stage::New)),
     ("打开", IconName::FolderOpen, Some(Stage::Open)),
     ("保存", IconName::Save, None),
     ("另存为", IconName::Copy, None),
     ("导出", IconName::FileDown, Some(Stage::Export)),
     ("模板管理", IconName::LayoutGrid, Some(Stage::Templates)),
-    ("账户", IconName::User, Some(Stage::Account)),
     ("选项", IconName::Settings, Some(Stage::Options)),
 ];
 
 impl PenKakuApp {
+    pub fn open_backstage(&mut self, stage: Stage, window: &mut Window, cx: &mut Context<Self>) {
+        if stage == Stage::Templates && self.backstage != Some(Stage::Templates) {
+            let st = cx.global::<AppState>();
+            let active = st.settings.page.template.clone();
+            let ix = active.and_then(|n| st.templates.templates.iter().position(|t| t.name == n)).unwrap_or(0);
+            self.templates.update(cx, |v, cx| v.select(ix, window, cx));
+        }
+        self.backstage = Some(stage);
+        window.focus(&self.backstage_focus, cx);
+        cx.notify();
+    }
+
+    pub fn close_backstage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.backstage = None;
+        self.focus_doc(window, cx);
+        cx.notify();
+    }
+
     pub(super) fn render_backstage(&mut self, stage: Stage, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let (bg, fg, nav_bg, nav_fg) = (theme.background, theme.foreground, theme.primary, theme.primary_foreground);
@@ -82,7 +97,6 @@ impl PenKakuApp {
             Stage::Open => ("打开", self.bs_open(cx)),
             Stage::Export => ("导出", self.bs_export(cx)),
             Stage::Templates => ("模板管理", self.templates.clone().into_any_element()),
-            Stage::Account => ("账户", self.bs_account(cx)),
             Stage::Options => ("选项", self.bs_options(cx)),
         };
         h_flex()
@@ -187,34 +201,6 @@ impl PenKakuApp {
     }
 
     #[inline(never)]
-    fn bs_account(&self, cx: &mut Context<Self>) -> AnyElement {
-        let st = cx.global::<AppState>();
-        let font = st.active_font.as_ref().map(|f| f.name.clone()).unwrap_or_else(|| "未选择".into());
-        let Some(user) = st.user.as_ref().map(|u| format!("{}（{}）", u.name, u.role)) else {
-            // Logged out: the login form. Only needed to download fonts.
-            return v_flex()
-                .gap_3()
-                .child(div().text_sm().text_color(cx.theme().muted_foreground).child(format!(
-                    "当前字体：{font}。无需登录也能使用全部功能；登录只用于下载云端字体，下载后的字体保存在本机。"
-                )))
-                .child(div().h(px(420.)).w(px(480.)).child(self.login.clone()))
-                .into_any_element();
-        };
-        v_flex()
-            .gap_3()
-            .child(h_flex().gap_3().child(Icon::new(IconName::User).with_size(px(40.))).child(div().text_lg().child(user)))
-            .child(div().text_sm().child(format!("当前字体：{font}")))
-            .child(
-                Button::new("bs-logout")
-                    .danger()
-                    .icon(Icon::new(IconName::LogOut))
-                    .label("退出登录")
-                    .on_click(|_: &ClickEvent, _w, cx| cx.global::<AppState>().session.send(Command::Logout)),
-            )
-            .into_any_element()
-    }
-
-    #[inline(never)]
     fn bs_options(&self, cx: &mut Context<Self>) -> AnyElement {
         let dark = cx.theme().mode == ThemeMode::Dark;
         let st = cx.global::<AppState>();
@@ -307,7 +293,7 @@ impl PenKakuApp {
                     .child(Button::new("opt-adddir").small().label("添加…").on_click(cx.listener(|t, _: &ClickEvent, w, cx| t.add_library_dir(w, cx)))),
             )
             .child(extra)
-            .child(div().text_xs().text_color(muted).child("每个字体是一个 SVG 文件；放进这些文件夹即可使用，无需重启。"))
+            .child(div().text_xs().text_color(muted).child("将单线 SVG 字体直接放入这些文件夹，无需重启。在「字体库」点「查看字符」可查看每款字体收录的字。"))
             .child(div().pt_1().text_sm().child("字体优化（读取字体时应用，不改动文件）："))
             .child(
                 h_flex()

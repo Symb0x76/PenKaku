@@ -94,10 +94,10 @@ impl PenKakuApp {
             let main = st.active_font.as_ref().map(|f| f.name.clone());
             let e0 = e.clone();
             let m = m.item(PopupMenuItem::new("文档字体（默认）").on_click(move |_, _w, cx| e0.update(cx, |d, cx| d.set_run_font(None, cx))));
-            st.fonts.list().into_iter().fold(m, |m, f| {
+            st.fonts.list().iter().fold(m, |m, f| {
                 let e = e.clone();
                 let name = (main.as_deref() != Some(f.name.as_str())).then(|| f.name.clone());
-                m.item(PopupMenuItem::new(f.name).on_click(move |_, _w, cx| e.update(cx, |d, cx| d.set_run_font(name.clone(), cx))))
+                m.item(PopupMenuItem::new(f.name.clone()).on_click(move |_, _w, cx| e.update(cx, |d, cx| d.set_run_font(name.clone(), cx))))
             })
         });
         let e = entity.clone();

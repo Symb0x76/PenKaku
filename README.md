@@ -24,9 +24,11 @@ An open-source, cross-platform **pen-plotter & handwriting-machine desktop host 
 
 Unlike traditional G-code senders built for CNC milling or raw vector art, this project unifies the entire handwriting workflow: **rich-text document editing → ruled/grid/table paper layout → deterministic handwriting synthesis → resilient serial streaming and line-exact resume**—plus direct vector PDF export for printing.
 
-> Runs natively on **Windows, macOS, and Linux**. Uses standard single-line SVG fonts (compatible with Inkscape Hershey Text) and works **100% offline**, while keeping backward compatibility with ChiXie cloud fonts and ChiXie3 import formats.
+> Runs offline on **Windows, macOS, and Linux** with local single-line SVG fonts, including Inkscape Hershey Text fonts. Existing ChiXie SVG fonts and ChiXie3 imports remain supported.
+
+> **Add fonts** by opening the font picker on the Home tab and choosing **字体库… → 打开字体文件夹**. Copy single-line `.svg` fonts directly into that folder. The default is `%USERPROFILE%\Documents\penkaku\Fonts` on Windows and usually `~/Documents/penkaku/Fonts` on macOS and Linux. The library shows the actual path.
 >
-> **ChiXie account login is supported:** sign in with your existing ChiXie (炽写) account to browse the cloud font catalog and download your fonts into the local library. Login is optional — once downloaded, fonts stay on disk and everything works offline.
+> If your fonts are already elsewhere, add that folder in **文件 → 选项 → 字体**. Use **导入…** for ZIP archives. The library refreshes automatically. Choose **查看字符** to inspect coverage or **使用** to select the font.
 
 ---
 
@@ -34,10 +36,10 @@ Unlike traditional G-code senders built for CNC milling or raw vector art, this 
 
 ```sh
 git clone https://github.com/Symb0x76/PenKaku && cd PenKaku   # 1. Install (Rust 1.98+, or grab a build from Releases)
-PENKAKU_FAKE=1 cargo run -p penkaku-gui                        # 2. Run with no hardware or account
+cargo run -p penkaku-gui                                    # 2. Open the editor with your local library
 ```
 
-3. **First run:** the editor opens. Writing a page streams G-code to a simulated Grbl board with live progress, so you can see the whole pipeline before connecting a plotter.
+3. Choose a font in **字体库** and type to preview it. To simulate a plotter, see [Try It Without Hardware](#try-it-without-hardware). Demo mode uses a separate temporary font folder.
 
 ## Key Features
 
@@ -88,7 +90,7 @@ In the open-source **CH340 + Arduino/ESP32 + GRBL** plotter ecosystem (such as `
 | **True Offline-First**              | Requires login to type, import, or use file menus; revokes fonts on heartbeat failure                       | **Local-first** SVG font and template libraries; editing, layout, export, and plotting work 100% offline                                                                                                                         |
 | **Native Performance**              | Per-character `QGraphicsItem` scene (requires "large text mode") and slow Python TPS warping                | Flat model + viewport culling + cached page paths + **deformed glyph cache (`DeformCache`)**; microsecond TPS solves; 16 styled pages relayout in ~**40 ms** and paint in **3–5 ms/frame** (CI debug build)                      |
 | **CH340 Recovery & Exact Resume**   | CH340 drops under motor load and switches COM numbers, breaking jobs                                        | Single device actor, character-counting streamer, `?` polling & `Bf:` resync, auto-reconnect on CH340/GD32 drop, **G-code line ↔ `(page, char id, stroke)` map** for **line-exact resume**, and immediate Feed Hold (`!`) pause  |
-| **Security & Open Formats**         | Plaintext passwords in `config.ini`; Python `pickle` deserialization (code execution risk); hard-coded keys | Passwords stored solely in the OS credential store (`keyring`); **safe opcode-only pickle reader**; open formats: **DOCX** (`customXml` keeps seed & char IDs), **SVG fonts**, **SVG templates** (+ **XLSX**), **TOML**, **ZIP** |
+| **Security & Open Formats**         | Plaintext passwords in `config.ini`; Python `pickle` deserialization (code execution risk); hard-coded keys | **Safe opcode-only pickle reader**; open formats: **DOCX** (`customXml` keeps seed & char IDs), **SVG fonts**, **SVG templates** (+ **XLSX**), **TOML**, **ZIP** |
 | **Editor & Typesetting Parity+**    | `Ctrl+Z` unimplemented; warning-only kinsoku; modal table overflow blocking                                 | Full command-pattern **Undo/Redo**; real **automatic kinsoku** (with hanging punctuation in grids); non-blocking overflow policies (shrink / add rows / clip); full Word-style & `Tab` table navigation                          |
 | **Self-Contained Documents**        | Templates, origin, and rotation live in global settings                                                     | Template, writing origin, page rotation, and per-char tweaks stay inside the document for reproducible output                                                                                                                    |
 
@@ -106,7 +108,7 @@ In the open-source **CH340 + Arduino/ESP32 + GRBL** plotter ecosystem (such as `
 - **Kinsoku, Grid Segmentation & Space Cleanup:** Automatic line-start/end punctuation rules, optional `jieba-rs` word segmentation in composition grids, letter/digit runs such as `24H` never split across lines, and a one-click 文本清理 that tidies text the way a hand writes it: no spaces between Chinese and Latin, around punctuation, or around `-> = + < >`; `，；：！？（）` half-width; `->` `=>` written as one arrow. When the font has no `→`, PenKaku asks first: convert (the arrow is drawn from the font's own `-` and `>`, shaft and head in one stroke) or keep `->` as typed.
 - **Navigation Pane & Non-Modal Find/Replace:** Sidebar jump lists for search matches and missing glyphs (`缺字`), plus case-sensitive and full-width/half-width-equivalent find/replace that preserves untouched character IDs.
 - **Format Painter, Mini Toolbar, Autosave & Vector PDF:** Sticky format painter, floating selection bar, `draft.docx` autosave, and vector PDF export with independent ink/background toggles. Unicode super/subscripts the font lacks (`²`, `₂`, `ⁿ` …) are written as their base character, smaller and raised or lowered.
-- **ChiXie Account Login & Cloud Fonts (炽写账号登录):** Log in with a ChiXie account in the GUI (or `CHIXIE_ACCOUNT` / `CHIXIE_PASSWORD` for the CLI) to list the online font catalog and your collected fonts, then download them as local SVG fonts. "Remember me" keeps the password only in the OS credential store.
+- **Check font coverage** by searching the library for a font name and selecting **查看字符**. Browse its characters or enter text to see which characters are present and which are missing.
 - **Reports With Pictures:** Word images open as spaces of their size (side by side inside tables) with a small 「图k」 written in each corner; a picture sheet (PDF, A4) packs the images tightly at exactly those sizes, numbered and with cut lines, to print, cut out and glue in.
 - **Full CLI (`penkaku-cli`):** Headless G-code generation, PDF export, serial/Telnet streaming, ESP3D TF card management, table detection, and a `fake-grbl` capture server.
 
@@ -133,8 +135,8 @@ In the open-source **CH340 + Arduino/ESP32 + GRBL** plotter ecosystem (such as `
 | **CJK Typesetting**            | Custom layout & kinsoku engine; optional `jieba-rs` (`segment` feature) for composition-grid word segmentation                                                                          |
 | **Graphics & File Watching**   | `image` (PNG/JPEG previews & raster table detection); `notify` for live library folder watching; `embed-resource` for Windows icons                                                     |
 | **Device & Concurrency**       | `serialport` (CH340 / GD32 / Bluetooth SPP), TCP/Telnet & ESP3D HTTP; `async-channel` driving a single-actor device loop                                                                |
-| **Crypto & Legacy Import**     | `reqwest` (`rustls`) for optional cloud font catalog; `aes`, `cbc`, `hmac`, `sha2`, `base64`; custom opcode-only pickle reader for `.cx`/`.cset`                                        |
-| **Config & OS Integration**    | `toml`, `serde`, `serde_json`; `directories` for OS-standard paths; `keyring` for OS credential stores                                                                                  |
+| **Legacy Import** | Custom opcode-only pickle reader for `.cx` and `.cset` files |
+| **Config & OS Integration** | `toml`, `serde`, `serde_json` and `directories` for OS-standard paths |
 | **CLI & Quality**              | `clap` (derive), `proptest` property tests, golden G-code regression suites, `PENKAKU_FAKE=1` offline simulator, `PENKAKU_AUTOTEST=1` GUI autotest, native 3-OS GitHub Actions CI       |
 
 ---
@@ -147,13 +149,13 @@ In the open-source **CH340 + Arduino/ESP32 + GRBL** plotter ecosystem (such as `
 penkaku/
 ├── Cargo.toml                     # Workspace members, shared dependencies, and build profiles
 ├── crates/
-│   ├── penkaku-core/            # Core: SVG font library, mixing/fixes, layout, handwriting/cursive/deformation, Settings, optional API & legacy config/.cset import
+│   ├── penkaku-core/            # Core: SVG font library, mixing/fixes, layout, handwriting/cursive/deformation, Settings, legacy config/.cset import
 │   ├── penkaku-doc/             # Document model: stable char IDs, attribute runs, paragraphs, undoable commands, DOCX/TXT/.chx I/O, find/replace
 │   ├── penkaku-template/        # Templates: ruled/dual-line/column/grid/table models, cell data sources, SVG library, ZIP/XLSX round-trip, .cx import
 │   ├── penkaku-import/          # Local table detector: vector PDF (lopdf) and raster/photo grid & merged-cell detection
 │   ├── penkaku-output/          # Output pipeline: Z/serpentine planning, page rotation/origin transforms, pen-color segments, G-code emitter, vector PDF export
 │   ├── penkaku-device/          # Device layer: serial/Telnet/ESP3D transports, Grbl streaming & resync, CH340 reconnect actor, LAN discovery
-│   ├── penkaku-gui/             # Desktop app: gpui UI, Ribbon/Backstage, editor, template editor, device drawer, calibration, fake backend/sim, OS resources (resources/)
+│   ├── penkaku-gui/             # Desktop app: gpui UI, Ribbon/Backstage, editor, template editor, device drawer, calibration, device simulator, OS resources (resources/)
 │   └── penkaku-cli/             # CLI binary (penkaku-cli) and fake-grbl TCP capture server
 └── docs/                          # Specs, rename proposal, protocol captures, and checklists
 ```
@@ -164,10 +166,9 @@ penkaku/
 | ---------------------------------------------------- | -------------------------------------------- | ----------------------------------------------------- | ------------------------------------------------------- | ----------------------------------------------------------------------------------- |
 | **Settings** (`settings.toml`)                       | `%APPDATA%\penkaku\config\settings.toml`     | `~/Library/Application Support/penkaku/settings.toml` | `~/.config/penkaku/settings.toml` (`$XDG_CONFIG_HOME`)  | Device profile, page defaults, handwriting style, UI preferences (**no passwords**) |
 | **Autosaved Draft** (`draft.docx`)                   | Same directory as `settings.toml`            | Same directory as `settings.toml`                     | Same directory as `settings.toml`                       | Autosaved on edits; falls back to legacy `draft.chx` if present                     |
-| **Runtime Caches** (`previews/`, `template_assets/`) | Same directory as `settings.toml`            | Same directory as `settings.toml`                     | Same directory as `settings.toml`                       | Font preview PNGs and active template background PNGs                               |
+| **Runtime Caches** (`template_assets/`) | Same directory as `settings.toml`            | Same directory as `settings.toml`                     | Same directory as `settings.toml`                       | Active template background PNGs                               |
 | **Font Library** (default)                           | `%USERPROFILE%\Documents\penkaku\Fonts\`     | `~/Documents/penkaku/Fonts/`                          | `~/Documents/penkaku/Fonts/` (`$XDG_DOCUMENTS_DIR`)     | One `.svg` per font; movable in **选项 › 字体** with extra watched folders          |
 | **Template Library** (default)                       | `%USERPROFILE%\Documents\penkaku\Templates\` | `~/Documents/penkaku/Templates/`                      | `~/Documents/penkaku/Templates/` (`$XDG_DOCUMENTS_DIR`) | One `.svg` per template; movable in **选项 › 模板** with extra read-only folders    |
-| **Account Password**                                 | Windows Credential Manager                   | macOS Keychain                                        | Linux Secret Service (D-Bus)                            | Stored strictly in the OS credential store under service `penkaku`                  |
 | **Fake / Demo Mode Data**                            | `%TEMP%\penkaku-demo\`                       | `$TMPDIR/penkaku-demo/`                               | `/tmp/penkaku-demo/`                                    | Isolated when `PENKAKU_FAKE=1` is set; real settings and libraries are untouched    |
 | **ChiXie3 Import Sources**                           | `%USERPROFILE%\ChiXie3\conf\`                | —                                                     | —                                                       | Optional manual import for `config.ini`, `.cx` templates, and `.cset` profiles      |
 
@@ -179,7 +180,7 @@ Download from the [**Releases**](https://github.com/Symb0x76/PenKaku/releases) p
 
 | File                                                      | What it is                                                                                                                                                             |
 | --------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `penkaku-portable-<OS>.zip` / `.tar.gz` (**recommended**) | Optimised build in a portable `penkaku` folder: settings, drafts, fonts, and templates live in a `data` folder beside the program, so the folder can go on a USB stick |
+| `penkaku-portable-<OS>.zip` / `.tar.gz` (**recommended**) | Optimised build with settings and drafts in a `data` folder beside the program. Font and template folders still default to the locations above. |
 | `penkaku-debug-<OS>.zip` / `.tar.gz`                      | Unoptimised debug build with the normal per-user data locations (see [File Locations](#file-locations)); on Linux it includes `install.sh`                             |
 | `sample-<OS>.pdf`                                         | A ruled sample page exported on that OS, for checking PDF output                                                                                                       |
 
@@ -187,7 +188,7 @@ Download from the [**Releases**](https://github.com/Symb0x76/PenKaku/releases) p
 - **macOS:** unpack and open `penkaku/penkaku.app`. The app is not notarized, so the first start requires right-click › Open (or `xattr -dr com.apple.quarantine`). In the portable build, `data` sits next to `penkaku.app`.
 - **Linux:** unpack and run `./penkaku/penkaku`. For a desktop menu entry and icon, use the debug package's `./penkaku/install.sh` (installs into `~/.local`; `PREFIX=/usr/local` system-wide). Ensure your user is in the `dialout` group for serial access.
 
-The portable mode is switched by the empty `portable` file next to the program: delete it and that copy uses the normal locations. Saved login passwords stay in the OS credential store and do not travel with the folder.
+An empty `portable` file next to the program enables portable mode. Delete it to restore the normal settings location.
 
 Ordinary CI runs only build and test; nothing is uploaded unless a version tag (`v*`) is pushed.
 
@@ -207,7 +208,7 @@ cargo run -p penkaku-gui
 On Linux (Debian / Ubuntu), install the system dependencies first:
 
 ```sh
-sudo apt-get install -y pkg-config libudev-dev libdbus-1-dev libfontconfig-dev libfreetype-dev \
+sudo apt-get install -y pkg-config libudev-dev libfontconfig-dev libfreetype-dev \
   libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev \
   libvulkan-dev mesa-vulkan-drivers libzstd-dev
 ```
@@ -221,36 +222,37 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 ---
 
-## Try It Without Hardware or an Account
+## Try It Without Hardware
 
 ```sh
 PENKAKU_FAKE=1 cargo run -p penkaku-gui
 ```
 
-`PENKAKU_FAKE=1` uses an offline demo backend and an in-process simulated Grbl board. Settings and libraries go to a temporary directory, leaving your real config and credentials untouched.
+`PENKAKU_FAKE=1` uses a small local sample font and a simulated Grbl board. Settings and libraries go to a temporary directory.
 
 Environment variables:
 
 | Variable                            | Effect                                                                          |
 | ----------------------------------- | ------------------------------------------------------------------------------- |
-| `PENKAKU_FAKE=1`                    | Offline demo backend + simulated Grbl device in a temp folder                   |
-| `PENKAKU_AUTOTEST=1`                | Scripted GUI test against the demo backend; prints `AUTOTEST_*` lines and quits |
+| `PENKAKU_FAKE=1`                    | Local demo font + simulated Grbl device in a temp folder                   |
+| `PENKAKU_AUTOTEST=1`                | Scripted GUI test with the demo font; prints `AUTOTEST_*` lines and quits |
 | `PENKAKU_SIM_DELAY_MS`              | Per-line delay (ms) for the simulated Grbl device (default `3`)                 |
 | `PENKAKU_PERF=1`                    | Logs layout and paint timings                                                   |
-| `CHIXIE_ACCOUNT`, `CHIXIE_PASSWORD` | Login credentials for CLI font commands                                         |
 
 ---
 
 ## Command Line (`penkaku-cli`)
 
-Run `penkaku-cli --help` to list every command and option:
+Run `penkaku-cli --help` to list every command and option.
+
+For `write`, `pdf` and `calibrate`, use `--font-id ID` from the local library or `--font file.svg` to open a file directly. Existing `--font-json file.json` commands still work.
 
 | Command                                  | Does                                                                                    |
 | ---------------------------------------- | --------------------------------------------------------------------------------------- |
 | `ports`, `discover`                      | List serial ports (highlighting CH340/GD32) or discover wireless boards on the LAN      |
 | `send`, `stream`                         | Send one command or stream a G-code file over serial or `--ip` Telnet                   |
 | `sd`                                     | Manage TF card files over ESP3D HTTP (`ls` / `upload` / `rm` / `run` / `status`)        |
-| `fonts`, `font-check`                    | List local/collected fonts, browse online catalog, or diagnose font decryption          |
+| `fonts` | List library folders, IDs, names, reported character counts and file paths. Filter with `--search NAME` or show the actual character set with `--chars ID`. |
 | `write`                                  | Lay out text into G-code, print to stdout/file, or stream directly to the board         |
 | `pdf`                                    | Lay out text on a ruled A4 page and save as vector PDF (`--no-ink` / `--no-background`) |
 | `detect-table`                           | Detect table frames and merged cells locally from a PDF or image (PNG/JPEG)             |

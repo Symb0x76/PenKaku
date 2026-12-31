@@ -1,138 +1,117 @@
-//! The font library as the app sees it: fonts by number (`FontKey::local_id`: the cloud id, or a
-//! negative hash for imported fonts), served from a cached scan of the library folders. The
-//! cache is refreshed after every change made here and when the folder watcher reports one.
+//! Immutable snapshot shared by the UI and background loaders. A new scan replaces it as a unit.
 
-use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::collections::HashMap;
+use std::path::PathBuf;
 
-use penkaku_core::Result;
 use penkaku_core::font::Font;
-use penkaku_core::font::library::{FontKey, FontLibrary, LibEntry};
-use penkaku_core::font::svg::FontSource;
+use penkaku_core::font::library::{FontLibrary, LibEntry};
+use penkaku_core::{Error, Result};
 
-/// One font of the library.
-#[derive(Debug, Clone)]
+use crate::font_preview::FontSummary;
+
 pub struct LocalFont {
     pub id: i64,
     pub name: String,
-    pub glyphs: usize,
-    pub path: PathBuf,
-    pub source: FontSource,
-    /// The same font also sits in this many other folders.
-    pub copies: usize,
+    pub entry: LibEntry,
 }
 
-impl From<&LibEntry> for LocalFont {
-    fn from(e: &LibEntry) -> Self {
-        Self { id: e.key.local_id(), name: e.meta.name.clone(), glyphs: e.chars, path: e.path.clone(), source: e.meta.source.clone(), copies: e.copies.len() }
+impl LocalFont {
+    pub fn summary(&self) -> FontSummary {
+        match self.entry.load() {
+            Ok((font, _)) => FontSummary::new(&font, &self.name),
+            Err(e) => {
+                log::warn!("reading {}: {e}", self.entry.path.display());
+                FontSummary::default()
+            }
+        }
     }
 }
 
 pub struct LibraryStore {
-    lib: RwLock<FontLibrary>,
-    entries: RwLock<Vec<LibEntry>>,
-    /// App cache folder (cloud preview images live in `previews/` under it).
-    cache_dir: PathBuf,
+    pub library: FontLibrary,
+    entries: Vec<LocalFont>,
+    by_id: HashMap<i64, usize>,
 }
 
 impl LibraryStore {
-    pub fn new(lib: FontLibrary, cache_dir: PathBuf) -> Self {
-        let _ = std::fs::create_dir_all(&lib.default_dir);
-        let entries = lib.scan();
-        Self { lib: RwLock::new(lib), entries: RwLock::new(entries), cache_dir }
+    pub fn new(library: FontLibrary) -> Self {
+        let _ = std::fs::create_dir_all(&library.default_dir);
+        let entries: Vec<_> = library.scan().into_iter().map(|entry| LocalFont {
+            id: entry.key.local_id(),
+            name: entry.display_name().into_owned(),
+            entry,
+        }).collect();
+        let by_id = entries.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
+        Self { library, entries, by_id }
     }
 
-    pub fn library(&self) -> FontLibrary {
-        self.lib.read().expect("library lock").clone()
+    pub fn list(&self) -> &[LocalFont] {
+        &self.entries
     }
 
-    /// Use other folders (after 选项 › 字体 changes) and rescan.
-    pub fn set_library(&self, lib: FontLibrary) {
-        let _ = std::fs::create_dir_all(&lib.default_dir);
-        *self.lib.write().expect("library lock") = lib;
-        self.rescan();
+    pub fn index_of(&self, id: i64) -> Option<usize> {
+        self.by_id.get(&id).copied()
     }
 
-    pub fn rescan(&self) {
-        let entries = self.library().scan();
-        *self.entries.write().expect("entries lock") = entries;
-    }
-
-    pub fn list(&self) -> Vec<LocalFont> {
-        self.entries.read().expect("entries lock").iter().map(LocalFont::from).collect()
-    }
-
-    pub fn get(&self, id: i64) -> Option<LocalFont> {
-        self.entries.read().expect("entries lock").iter().find(|e| e.key.local_id() == id).map(LocalFont::from)
-    }
-
-    pub fn contains(&self, id: i64) -> bool {
-        self.get(id).is_some()
+    pub fn get(&self, id: i64) -> Option<&LocalFont> {
+        self.index_of(id).map(|i| &self.entries[i])
     }
 
     pub fn name_of(&self, id: i64) -> Option<String> {
-        self.get(id).map(|f| f.name)
+        self.get(id).map(|f| f.name.clone())
     }
 
     /// The first local font called `name`.
     pub fn id_of(&self, name: &str) -> Option<i64> {
-        self.entries.read().expect("entries lock").iter().map(LocalFont::from).find(|f| f.name == name).map(|f| f.id)
+        self.entries.iter().find(|f| f.name == name).map(|f| f.id)
     }
 
-    /// The default library folder.
     pub fn dir(&self) -> PathBuf {
-        self.library().default_dir
-    }
-
-    pub fn cache_dir(&self) -> &Path {
-        &self.cache_dir
-    }
-
-    /// Save a downloaded cloud font.
-    pub fn save(&self, id: i64, name: &str, font: &Font) -> Result<()> {
-        self.library().save_cloud(id, name, font)?;
-        self.rescan();
-        Ok(())
-    }
-
-    /// Give a cloud font its real name (old stores saved placeholders). `false` when it is not a
-    /// cloud font in the library.
-    pub fn rename(&self, id: i64, name: &str) -> Result<bool> {
-        let key = FontKey::from_local_id(id);
-        if key.cloud_id().is_none() || !self.contains(id) {
-            return Ok(false);
-        }
-        let (font, _) = self.library().load(&key)?;
-        self.save(id, name, &font)?;
-        Ok(true)
+        self.library.default_dir.clone()
     }
 
     pub fn load(&self, id: i64) -> Result<Font> {
-        Ok(self.library().load(&FontKey::from_local_id(id))?.0)
+        let f = self.get(id).ok_or_else(|| Error::Font(format!("font {id} is not in the library")))?;
+        Ok(f.entry.load()?.0)
     }
 
-    pub fn remove(&self, id: i64) -> Result<()> {
-        self.library().remove(&FontKey::from_local_id(id))?;
-        self.rescan();
-        Ok(())
+    /// Only content-derived keys identify unchanged bytes. A legacy ID can be overwritten
+    /// in place, and a filename change can change the preview of an unnamed font.
+    pub fn retain_summaries(&self, previous: &Self, summaries: &mut HashMap<i64, FontSummary>) {
+        summaries.retain(|&id, summary| {
+            let Some((old, new)) = previous.get(id).zip(self.get(id)) else { return false };
+            !summary.chars.is_empty() && new.entry.key.cloud_id().is_none()
+                && old.entry.key == new.entry.key && old.name == new.name
+        });
     }
+}
 
-    /// Import `.svg` / `.zip` files; returns the ids of the fonts found in them.
-    pub fn import(&self, paths: &[PathBuf]) -> Result<Vec<i64>> {
-        let keys = self.library().import(paths)?;
-        self.rescan();
-        Ok(keys.iter().map(FontKey::local_id).collect())
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use penkaku_core::font::svg::{self, FontMeta, FontSource};
 
-    pub fn export(&self, ids: &[i64], dest: &Path) -> Result<()> {
-        let keys: Vec<FontKey> = ids.iter().map(|&id| FontKey::from_local_id(id)).collect();
-        self.library().export(&keys, dest)
-    }
-
-    /// Move the default folder's fonts to `new_dir`; returns the new library.
-    pub fn move_default(&self, new_dir: &Path) -> Result<FontLibrary> {
-        let moved = self.library().move_default(new_dir)?;
-        self.set_library(moved.clone());
-        Ok(moved)
+    #[test]
+    fn refresh_reuses_only_unchanged_content_and_display_name() {
+        let dir = std::env::temp_dir().join(format!("penkaku-snapshot-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let lib = FontLibrary::new(dir.clone(), vec![]);
+        let font = Font::from_json(include_bytes!("../../penkaku-core/tests/fixtures/font_fixture.json")).unwrap();
+        lib.save_cloud(1, "legacy", &font).unwrap();
+        for name in ["keep", "remove", "retry", ""] {
+            let meta = FontMeta { name: name.into(), source: FontSource::Imported };
+            let stem = if name.is_empty() { "old" } else { name };
+            std::fs::write(dir.join(format!("{stem}.svg")), svg::write(&font, &meta)).unwrap();
+        }
+        let old = LibraryStore::new(lib.clone());
+        let mut summaries: HashMap<_, _> = old.list().iter().map(|f| (f.id, f.summary())).collect();
+        summaries.insert(old.id_of("retry").unwrap(), FontSummary::default());
+        std::fs::rename(dir.join("old.svg"), dir.join("new.svg")).unwrap();
+        std::fs::remove_file(dir.join("remove.svg")).unwrap();
+        let new = LibraryStore::new(lib);
+        new.retain_summaries(&old, &mut summaries);
+        assert_eq!(summaries.len(), 1);
+        assert!(summaries.contains_key(&new.id_of("keep").unwrap()));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

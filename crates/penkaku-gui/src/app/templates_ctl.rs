@@ -248,7 +248,7 @@ impl PenKakuApp {
         let empty = list.is_empty();
         let mut row = h_flex().gap_4().flex_wrap();
         if g.tab == 1 && current.is_none() && query.is_empty() {
-            row = row.child(card(0, "空白文档".into(), "", None).on_click(cx.listener(|t, _: &ClickEvent, w, cx| t.new_doc(Some(None), w, cx))));
+            row = row.child(card(0, "空白文档".into(), "", None).on_click(cx.listener(|t, _: &ClickEvent, w, cx| t.new_doc(None, w, cx))));
         }
         for (i, t) in list.into_iter().enumerate() {
             let (name, fav, kind) = (t.name.clone(), t.favourite, t.kind_label());
@@ -264,7 +264,7 @@ impl PenKakuApp {
                     cx.stop_propagation();
                     a.toggle_favourite(&star_name, cx);
                 }));
-            row = row.child(div().relative().child(card(i + 1, name.clone(), kind, Some(t)).on_click(cx.listener(move |a, _: &ClickEvent, w, cx| a.new_doc(Some(Some(name.clone())), w, cx)))).child(star));
+            row = row.child(div().relative().child(card(i + 1, name.clone(), kind, Some(t)).on_click(cx.listener(move |a, _: &ClickEvent, w, cx| a.new_doc(Some(name.clone()), w, cx)))).child(star));
         }
         v_flex()
             .gap_3()

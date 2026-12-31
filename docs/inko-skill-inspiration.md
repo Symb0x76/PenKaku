@@ -64,7 +64,7 @@ PenKaku 已支持“缺字”侧边栏跳转（`penkaku-gui`）和单字微调 [
 - **LaTeX 手写子集与等价替换表**：整理了 `\geqslant` → `\geq`、单位写入公式（避免 `$x$ cm` 被误排为上标）等规则。
 
 ### PenKaku 现状
-PenKaku 的“文本清理”（见 [doc_view.rs](file:///d:/Projects/Rust/penkaku/crates/penkaku-gui/src/doc_view.rs#L664)、[ribbon_tabs.rs](file:///d:/Projects/Rust/penkaku/crates/penkaku-gui/src/app/ribbon_tabs.rs#L284-L303)）已支持去中英空格、标点半角化、`->` 转箭头；[compose.rs](file:///d:/Projects/Rust/penkaku/crates/penkaku-core/src/font/compose.rs) 支持用字体自身笔画合成缺失的数学单字符号（`≤ × ÷ √ ①..㊿` 等）。
+PenKaku 的“文本清理”（见 [doc_view.rs](../crates/penkaku-gui/src/doc_view.rs#L693)、[home.rs](../crates/penkaku-gui/src/app/ribbon_tabs/home.rs#L219)）已支持去中英空格、标点半角化、`->` 转箭头。[compose.rs](../crates/penkaku-core/src/font/compose.rs) 支持用字体自身笔画合成缺失的数学单字符号（`≤ × ÷ √ ①..㊿` 等）。
 
 ### 建议方案
 1. **扩展“文本清理”选项**（`penkaku-doc`）：

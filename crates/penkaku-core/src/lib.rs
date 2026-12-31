@@ -1,11 +1,9 @@
-//! penkaku core: documents, layout, device settings, fonts, backend API and settings.
+//! PenKaku core: local stroke fonts, layout, handwriting and settings.
 //! Protocol notes: `docs/protocol.md`.
 
-pub mod api;
 pub mod calibration;
 pub mod chixie3_devices;
 pub mod config;
-pub mod credentials;
 pub mod deformation;
 pub mod diagram;
 pub mod font;
@@ -15,7 +13,6 @@ pub mod layout;
 pub mod path;
 pub mod pickle;
 pub mod profile;
-pub mod session;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -33,8 +30,6 @@ pub enum Error {
     Font(String),
     #[error("api: {0}")]
     Api(String),
-    #[error("credential store: {0}")]
-    Credential(String),
     #[error("config: {0}")]
     Config(String),
     #[error("timeout waiting for device")]

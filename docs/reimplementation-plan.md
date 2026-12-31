@@ -1,5 +1,7 @@
 # PenKaku: full ChiXie3 reimplementation plan
 
+> Historical context only. PenKaku has retired the account and cloud service plans. See the [current README](../README.md) for local fonts and CLI usage.
+
 Status: draft, 2026-11-08. The product and the repository are both **PenKaku** (published
 company-wide; briefly called "SAST Writer" on 2026-11-08).
 Input: [chixie3-features.md](chixie3-features.md), the ChiXie3 spec. It has 140 features, their

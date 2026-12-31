@@ -10,30 +10,20 @@ use penkaku_core::config::Settings;
 use penkaku_core::font::Font;
 use penkaku_core::font::library::FontKey;
 use penkaku_core::font::fontset::FontSet;
-use penkaku_core::session::SessionHandle;
 use penkaku_template::{Template, TemplateStore};
 use gpui_kit::Global;
 
-use crate::cloud_preview::CloudPreview;
-use crate::font_preview::FontPreview;
+use crate::font_preview::FontSummary;
 
-pub struct User {
-    pub name: String,
-    pub role: String,
-}
-
-/// The decrypted font currently used for writing (memory only; tied to this login).
+/// The local font currently used for writing.
 pub struct ActiveFont {
     pub id: i64,
     pub name: String,
-    pub font: Arc<Font>,
 }
 
 pub struct AppState {
     pub settings: Settings,
     pub settings_path: PathBuf,
-    pub session: SessionHandle,
-    pub user: Option<User>,
     /// The main (主线) font, for names in the UI.
     pub active_font: Option<ActiveFont>,
     /// Every font writing uses: roles, mix and fallbacks (see `PenKakuApp::reload_fonts`).
@@ -48,13 +38,11 @@ pub struct AppState {
     pub templates: TemplateStore,
     /// Where templates are kept: one SVG each (`Documents/penkaku/Templates` + extra folders).
     pub template_lib: penkaku_template::library::TemplateLibrary,
-    /// Downloaded fonts kept on this computer (work without login).
+    /// Local SVG fonts, including any shared folders.
     pub fonts: std::sync::Arc<crate::font_lib::LibraryStore>,
     pub templates_path: PathBuf,
-    /// Font picker previews by font id (built from local fonts in the background).
-    pub previews: HashMap<i64, Arc<FontPreview>>,
-    /// Server preview images of fonts that are not downloaded.
-    pub cloud_previews: HashMap<i64, CloudPreview>,
+    /// Small summaries of the original SVGs, before any fixes or synthesized glyphs.
+    pub font_summaries: HashMap<i64, FontSummary>,
 }
 
 impl Global for AppState {}

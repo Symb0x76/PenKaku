@@ -1,9 +1,5 @@
 //! Persistent settings (`%APPDATA%\penkaku\config\settings.toml` on Windows) and a one-shot
 //! importer for ChiXie3's `config.ini`.
-//!
-//! Secrets never go here: the account is stored, the password lives in the OS credential store
-//! (`credentials.rs`). The importer deliberately ignores ChiXie3's `[LoginConfig]`, which holds the
-//! password in plaintext.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -20,9 +16,6 @@ pub const DEFAULT_BAUD: u32 = 115_200;
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    /// Last login account (phone/email). Password: see `credentials`.
-    pub account: Option<String>,
-    pub remember_password: bool,
     pub device: DeviceSettings,
     pub page: PageSettings,
     pub style: StyleFile,
@@ -324,8 +317,8 @@ fn parse_ini(text: &str) -> HashMap<(String, String), String> {
     out
 }
 
-/// Marker file that makes a copy portable: with it next to the program, settings, fonts and
-/// templates live in a `data` folder beside it instead of the user's config dir.
+/// Marker file that moves settings to a `data` folder beside the program.
+/// The font and template library folders are configured separately.
 pub const PORTABLE_MARKER: &str = "portable";
 
 /// The portable data folder for the program at `exe`, if a [`PORTABLE_MARKER`] sits next to it.
@@ -461,15 +454,26 @@ stroke_deform_degree=1
         let dir = std::env::temp_dir().join(format!("chixie-cfg-{}", std::process::id()));
         let path = dir.join("settings.toml");
         assert_eq!(Settings::load(&path).unwrap(), Settings::default());
-        let mut s = Settings { account: Some("13800000000".into()), remember_password: true, ..Default::default() };
+        let mut s = Settings::default();
         s.device.last_port = Some("COM4".into());
         s.style = import_chixie3(INI);
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path).unwrap(), s);
-        let text = std::fs::read_to_string(&path).unwrap();
-        let has_password_key = text.lines().any(|l| l.trim_start().to_lowercase().starts_with("password"));
-        assert!(!has_password_key, "no password field may be persisted:\n{text}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_account_fields_are_discarded_but_local_font_selection_survives() {
+        let old = r#"account = "old-user"
+remember_password = true
+[fonts.roles]
+main = "cloud:42"
+"#;
+        let settings: Settings = toml::from_str(old).unwrap();
+        assert_eq!(settings.fonts.roles.main, Some(crate::font::library::FontKey::cloud(42)));
+        let saved = toml::to_string(&settings).unwrap();
+        assert!(!saved.contains("account") && !saved.contains("password") && !saved.contains("old-user"));
+        assert_eq!(toml::from_str::<Settings>(&saved).unwrap(), settings);
     }
 
     #[test]
@@ -501,8 +505,7 @@ stroke_deform_degree=1
 
     #[test]
     fn partial_files_fill_defaults() {
-        let s: Settings = toml::from_str("account = \"x\"\n[page]\nfont_size = 80.0\n").unwrap();
-        assert_eq!(s.account.as_deref(), Some("x"));
+        let s: Settings = toml::from_str("[page]\nfont_size = 80.0\n").unwrap();
         assert_eq!(s.page.font_size, 80.0);
         assert_eq!(s.page.line_height, 10.25);
     }

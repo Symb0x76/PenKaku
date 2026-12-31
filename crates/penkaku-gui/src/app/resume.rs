@@ -3,7 +3,7 @@
 //! 开始续写; the page is re-emitted from that character's first stroke, byte-identical to the
 //! uninterrupted tail, then the following pages run as usual.
 
-use penkaku_output::{self as gcode, PageCode, Written};
+use penkaku_output as gcode;
 use penkaku_device::device::{Event as DevEvent, JobOutcome, PLANNER_DEPTH};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::notification::Notification;
@@ -15,25 +15,28 @@ use super::PenKakuApp;
 use crate::state::AppState;
 
 /// What a running job's lines mean, to name the character where it stopped.
-pub(crate) struct JobMeta {
-    first_page: usize,
-    /// Per job page: (line of each stroke's `G0`, char index of each stroke).
-    pages: Vec<(Vec<usize>, Vec<usize>)>,
-    /// Character ids at job start, so the break point survives later edits.
-    ids: Vec<u64>,
+pub(super) struct JobMeta {
+    page: usize,
+    /// The stable character ID at each stroke's first G-code line. A stroke
+    /// without a matching character retains its position in the map.
+    strokes: Vec<(usize, Option<u64>)>,
 }
 
 impl JobMeta {
-    pub fn new(first_page: usize, codes: &[PageCode], pages: &[Written], ids: &[u64]) -> Self {
-        let pages = codes.iter().zip(pages).map(|(c, w)| (c.stroke_lines.clone(), w.page.stroke_chars.clone())).collect();
-        Self { first_page, pages, ids: ids.to_vec() }
+    pub(super) fn new(page: usize, lines: &[usize], stroke_chars: &[usize], ids: &[u64]) -> Self {
+        let strokes = lines.iter().enumerate().map(|(i, &line)| {
+            let id = stroke_chars.get(i).and_then(|&c| ids.get(c)).copied();
+            (line, id)
+        }).collect();
+        Self { page, strokes }
     }
 
-    /// Id of the character drawn by the stroke that holds line `line` of document page `page`.
     fn char_id(&self, page: usize, line: usize) -> Option<u64> {
-        let (lines, chars) = self.pages.get(page.checked_sub(self.first_page)?)?;
-        let k = lines.partition_point(|&s| s <= line).saturating_sub(1);
-        self.ids.get(*chars.get(k)?).copied()
+        if page != self.page {
+            return None;
+        }
+        let k = self.strokes.partition_point(|&(start, _)| start <= line).saturating_sub(1);
+        self.strokes.get(k)?.1
     }
 }
 
@@ -54,7 +57,7 @@ enum Pick {
 }
 
 impl Resume {
-    pub fn job_started(&mut self, meta: Option<JobMeta>) {
+    pub(super) fn job_started(&mut self, meta: Option<JobMeta>) {
         self.meta = meta;
     }
 
@@ -163,19 +166,14 @@ impl PenKakuApp {
         }
         let layout = self.doc.read(cx).document();
         let Some(page_ix) = layout.boxes.get(i).map(|b| b.page) else { return };
-        let profile = cx.global::<AppState>().settings.device.profile.clone();
         let written = self.written_pages(cx);
         let Some(page) = written.get(page_ix) else { return };
         let k = page.page.first_stroke_from(i);
-        let codes: Vec<PageCode> = vec![gcode::emit_written(page, &profile).from_stroke(k)];
-        let mut first = page.clone();
-        first.page.stroke_chars.drain(..k.min(first.page.stroke_chars.len()));
-        let ids = self.doc.read(cx).doc().ids().to_vec();
-        self.resume.job_started(Some(JobMeta::new(page_ix, &codes, &[first], &ids)));
-        self.writing_started(page_ix);
-        let job = super::job_of(page_ix, codes);
+        let profile = &cx.global::<AppState>().settings.device.profile;
+        let code = gcode::emit_written(page, profile).from_stroke(k);
+        let chars = page.page.stroke_chars.get(k..).unwrap_or_default();
         self.resume.open = false;
-        self.device.update(cx, |d, cx| d.run(job, cx));
+        self.stream_page(page_ix, code, chars, cx);
     }
 
     /// The 断点续写 card at the top of the task pane.
@@ -224,11 +222,19 @@ mod tests {
     use super::*;
 
     #[core::prelude::v1::test]
+    fn resumed_page_keeps_unmapped_strokes_and_original_ids() {
+        let meta = JobMeta::new(3, &[1, 4, 8], &[2, usize::MAX, 1], &[10, 11, 12]);
+        assert_eq!(meta.char_id(3, 0), Some(12));
+        assert_eq!(meta.char_id(3, 4), None);
+        assert_eq!(meta.char_id(3, 8), Some(11));
+        assert_eq!(meta.char_id(4, 1), None);
+        assert_eq!(JobMeta::new(3, &[], &[], &[]).char_id(3, 0), None);
+    }
+
+    #[core::prelude::v1::test]
     fn break_point_names_the_character() {
         // Page 2 of a job starting at page 2: strokes at lines 1, 6, 11 draw chars 0, 0, 3.
-        let codes = [PageCode { text: String::new(), stroke_lines: vec![1, 6, 11], pens: vec![] }];
-        let pages = [Written { page: penkaku_core::layout::Page { stroke_chars: vec![0, 0, 3], ..Default::default() }, ..Default::default() }];
-        let meta = JobMeta::new(2, &codes, &pages, &[10, 11, 12, 13]);
+        let meta = JobMeta::new(2, &[1, 6, 11], &[0, 0, 3], &[10, 11, 12, 13]);
         assert_eq!(meta.char_id(2, 7), Some(10));
         assert_eq!(meta.char_id(2, 12), Some(13));
         assert_eq!(meta.char_id(2, 0), Some(10), "header line: first stroke");

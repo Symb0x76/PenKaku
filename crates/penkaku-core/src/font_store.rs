@@ -1,6 +1,5 @@
-//! Local font library: fonts downloaded once (login needed) are kept on disk so the program
-//! works offline afterwards. Stored next to `settings.toml` as `fonts/<id>.json` (the decrypted
-//! glyph map, same shape as the server's plaintext) plus `fonts/index.json` (id → name).
+//! Legacy local font store, used to migrate existing libraries to SVG. Next to `settings.toml`,
+//! `fonts/<id>.json` holds the glyph map and `fonts/index.json` records font names.
 
 use std::path::{Path, PathBuf};
 
